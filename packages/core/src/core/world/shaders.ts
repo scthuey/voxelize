@@ -640,6 +640,7 @@ uniform float uHasGreedyFrame;
 uniform vec3 uAmbientColor;
 uniform float uMinLightLevel;
 uniform float uBaseAmbient;
+uniform vec3 uOpenBelow;
 uniform vec4 uFaceShades;
 ${FAR_SEAM_UNIFORM_DECLARATIONS}
 ${FAR_SEAM_FUNCTIONS}
@@ -1121,6 +1122,11 @@ vec3 bounceLight = uAmbientColor * 0.04 * (1.0 - shadow) * sunExposure * uSunlig
 bounceLight *= downTransmit;
 sunTotal += bounceLight;
 sunTotal += globalAmbient;
+// Daylight from open sky or sea below a floating world, which the sun's
+// flood cannot carry under an overhang: it fills only what the sun leaves
+// dark, most on faces turned down. Black - nothing - for a world on ground.
+float openBelowWeight = clamp(0.5 - 0.5 * vWorldNormal.y, 0.0, 1.0);
+sunTotal += uOpenBelow * openBelowWeight * (1.0 - sunVisibility) * downTransmit;
 sunTotal += underwaterFill;
 ${LOCAL_LIGHTS_ROOM_FILL_FRAGMENT}
 vec3 totalLight = 1.0 - (1.0 - sunTotal) * (1.0 - torchLight);

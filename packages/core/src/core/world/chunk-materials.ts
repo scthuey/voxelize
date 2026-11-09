@@ -413,6 +413,7 @@ export function makeChunkShaderMaterial(
       uFaceShades: chunksUniforms.faceShades,
       uMinLightLevel: chunksUniforms.minLightLevel,
       uBaseAmbient: chunksUniforms.baseAmbient,
+      uOpenBelow: chunksUniforms.openBelow,
       uFogNear: chunksUniforms.fogNear,
       uFogFar: chunksUniforms.fogFar,
       uFogColor: chunksUniforms.fogColor,

@@ -15,6 +15,12 @@ export type ChunkSharedPoolStats = {
 };
 
 const DEFAULT_MAX_SLOTS = 512;
+/**
+ * The most the pool reserves, bytes: 512 slots of a 64x64x112 column. A taller
+ * column gets fewer slots rather than a buffer the browser refuses (160 rows
+ * asked for 2.7 GB and threw); chunks past the last slot are copied instead.
+ */
+const MAX_POOL_BYTES = 512 * 64 * 64 * 112 * 8;
 
 export class ChunkSharedPool {
   private static instance: ChunkSharedPool | null = null;
@@ -84,7 +90,9 @@ export class ChunkSharedPool {
       if (this.slots.size > 0) {
         return false;
       }
-      this.initializeBuffer(elementCount);
+      if (!this.initializeBuffer(elementCount)) {
+        return false;
+      }
     }
 
     const slotIndex = this.allocateSlotIndex();
@@ -136,15 +144,31 @@ export class ChunkSharedPool {
     this.slots.delete(key);
   }
 
-  private initializeBuffer(elementCount: number): void {
+  private initializeBuffer(elementCount: number): boolean {
     const bytesPerArray = elementCount * Uint32Array.BYTES_PER_ELEMENT;
     const bytesPerSlot = bytesPerArray * 2;
-    const totalBytes = bytesPerSlot * this.maxSlots;
+    let slots = Math.min(
+      this.maxSlots,
+      Math.floor(MAX_POOL_BYTES / bytesPerSlot),
+    );
 
-    this.buffer = new SharedArrayBuffer(totalBytes);
+    // Halve on refusal: a smaller pool still spares most chunks the copy.
+    this.buffer = null;
+    for (; slots >= 16 && !this.buffer; slots = Math.floor(slots / 2)) {
+      try {
+        this.buffer = new SharedArrayBuffer(bytesPerSlot * slots);
+        this.maxSlots = slots;
+      } catch {
+        this.buffer = null;
+      }
+    }
+    if (!this.buffer) {
+      return false;
+    }
     this.elementCountPerSlot = elementCount;
     this.freeSlotIndices = Array.from({ length: this.maxSlots }, (_, i) => i);
     this.slots.clear();
+    return true;
   }
 
   private allocateSlotIndex(): number | null {

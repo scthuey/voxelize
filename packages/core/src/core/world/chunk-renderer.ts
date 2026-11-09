@@ -129,6 +129,8 @@ export class ChunkRenderer {
     faceShades: { value: Vector4 };
     minLightLevel: { value: number };
     baseAmbient: { value: number };
+    /** Light from open sky below a floating world (linear RGB); black for none. */
+    openBelow: { value: Color };
     sunlightIntensity: { value: number };
     time: { value: number };
     lightIntensityAdjustment: { value: number };
@@ -223,6 +225,7 @@ export class ChunkRenderer {
     faceShades: { value: new Vector4(0.7, 0.85, 0.62, 1.0) },
     minLightLevel: { value: 0.04 },
     baseAmbient: { value: 0.005 },
+    openBelow: { value: new Color(0, 0, 0) },
     sunlightIntensity: { value: 1 },
     time: { value: 0 },
     lightIntensityAdjustment: { value: 0.8 },
