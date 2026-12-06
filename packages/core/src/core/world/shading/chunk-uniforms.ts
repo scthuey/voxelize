@@ -102,6 +102,12 @@ export function createChunkUniforms() {
     faceShades: worldUniform(new Vector4(0.7, 0.85, 0.62, 1.0)),
     minLightLevel: worldUniform(0.04),
     baseAmbient: worldUniform(0.005),
+    /**
+     * Daylight from open sky or sea below a floating world (linear RGB),
+     * which the sun's flood cannot carry under an overhang. Black, the
+     * default, for a world on ground.
+     */
+    openBelow: worldUniform(new Color(0, 0, 0)),
     sunlightIntensity: worldUniform(1),
     time: worldUniform(0),
     lightIntensityAdjustment: worldUniform(0.8),
@@ -117,6 +123,14 @@ export function createChunkUniforms() {
     farCover: worldUniform(new Vector4(0, 0, 16, 1)),
     /** The seam band's ramp scale; 0 keeps the loaded edge hard. */
     farSeam: worldUniform(0),
+    /**
+     * World space to the block space the cover mask and the far layer are
+     * laid out in: the inverse of the world's own transform, identity unless
+     * the host scales or moves the world (`World.update` keeps it).
+     */
+    farBlockFromWorld: worldUniform(new Matrix4()),
+    /** Block space back to world space: the world's own transform. */
+    farWorldFromBlock: worldUniform(new Matrix4()),
     skyFogTopColor: worldUniform(new Color(0.4, 0.6, 0.9)),
     skyFogMiddleColor: worldUniform(new Color(0.7, 0.8, 0.95)),
     skyFogBottomColor: worldUniform(new Color(0.15, 0.18, 0.25)),

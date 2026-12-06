@@ -32,6 +32,8 @@ import {
   select,
   smoothstep,
   uniform,
+  uv,
+  varying,
   varyingProperty,
   vec2,
   vec3,
@@ -833,7 +835,9 @@ export class ChunkMaterial extends NodeMaterial {
     // area this fragment yields to the far layer by an ordered dither.
     // Fluids keep drawing; the far water plane lies under them anyway.
     if (kind !== "fluid") {
-      If(farSeam(chunk).chunkYields(v.worldPosition.xz), () => {
+      // The mask is laid out in blocks; a host may scale the world.
+      const blockXz = chunk.farBlockFromWorld.mul(vec4(v.worldPosition, 1)).xz;
+      If(farSeam(chunk).chunkYields(blockXz), () => {
         Discard();
       });
     }
@@ -857,7 +861,15 @@ export class ChunkMaterial extends NodeMaterial {
       normalize(mat3(frame).mul(v.worldNormal)),
       v.worldNormal,
     );
-    const innerMin = floor(v.mapUv.div(cellSize)).mul(cellSize).add(padding);
+    // The cell comes from a flat UV, the face's provoking vertex's, not the
+    // interpolated one: every corner of a quad holds a UV inside its cell,
+    // but across a long quad seen far off at a grazing angle the
+    // interpolated value drifts over the cell's edge, and the fragment tiled
+    // its neighbour's texture (the unknown checker's magenta, where that
+    // neighbour is an unused slot).
+    const cellUv = varying(uv(), "vChunkCellUv");
+    cellUv.setInterpolation("flat");
+    const innerMin = floor(cellUv.div(cellSize)).mul(cellSize).add(padding);
     const innerSize = cellSize.sub(padding.mul(2));
     const isGreedy = v.isGreedy.greaterThan(0.5);
     const finalUv = select(
@@ -1224,6 +1236,15 @@ export class ChunkMaterial extends NodeMaterial {
           .mul(downTransmit),
       )
       .add(globalAmbient)
+      // Daylight from open sky or sea below a floating world: it fills only
+      // what the sun leaves dark, most on faces turned down. Black for a
+      // world on ground.
+      .add(
+        c.openBelow
+          .mul(clamp(v.worldNormal.y.mul(-0.5).add(0.5), 0, 1))
+          .mul(sunVisibility.oneMinus())
+          .mul(downTransmit),
+      )
       .add(underwaterFill)
       // Room fill: the lamps the camera sees lift sky-less surfaces past
       // their flood's reach, like bounce light.

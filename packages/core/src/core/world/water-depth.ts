@@ -470,10 +470,18 @@ export class WaterDepthPass {
     if (warm.children.length === 0) return;
     const previousTarget = renderer.getRenderTarget();
     renderer.setRenderTarget(this.targetOfSize(1, 1));
+    let compiling: Promise<void>;
     try {
-      await renderer.compileAsync(warm, camera, this.scene);
+      // compileAsync reads the bound target synchronously. Unbound at once:
+      // held across the await, every frame drawn while it compiles would
+      // render into this 1x1 depth target.
+      compiling = renderer.compileAsync(warm, camera, this.scene);
     } finally {
       renderer.setRenderTarget(previousTarget);
+    }
+    try {
+      await compiling;
+    } finally {
       for (const geometry of geometries) geometry.dispose();
     }
   }

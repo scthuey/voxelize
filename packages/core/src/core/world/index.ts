@@ -1500,13 +1500,8 @@ export class World<T = any> extends Scene implements NetIntercept {
    * panes in view (`WaterDepthPass`) and then the scene.
    */
   renderFrame(renderer: Renderer, camera: Camera, target: RenderTarget | null) {
-    // The GPU terrain's culls for this view, before any pass opens. A cull
-    // asked for by the first bucket to draw runs in the middle of that
-    // pass: the renderer ends it, computes, and opens it again, and a pass
-    // the size of the frame was stored and loaded back for nothing.
-    this.gpuTerrainCulls.cullFor(renderer, camera);
     if (!this.orderIndependent) {
-      this.waterDepth.render(renderer, camera);
+      this.renderPrepasses(renderer, camera);
       renderer.setRenderTarget(target);
       renderer.render(this, camera);
       return;
@@ -1524,6 +1519,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       };
     }
     renderer.setTransparentSort(this.orderIndependentSort.sort);
+    this.gpuTerrainCulls.cullFor(renderer, camera);
     this.waterDepth.render(renderer, camera, "all");
     if (!target) {
       renderer.setRenderTarget(null);
@@ -1531,6 +1527,21 @@ export class World<T = any> extends Scene implements NetIntercept {
       return;
     }
     this.orderIndependent.render(renderer, this, camera, target);
+  }
+
+  /**
+   * What a sorted frame draws before the scene (`renderFrame` without
+   * order-independent blending), for a host that draws this world inside a
+   * scene of its own and renders that scene itself afterwards: the GPU
+   * terrain's culls for this view, before any pass opens (a cull asked for
+   * by the first bucket to draw runs in the middle of that pass: the
+   * renderer ends it, computes, and opens it again, and a pass the size of
+   * the frame was stored and loaded back for nothing), then the depth of
+   * the water near the panes in view (`WaterDepthPass`).
+   */
+  renderPrepasses(renderer: Renderer, camera: Camera) {
+    this.gpuTerrainCulls.cullFor(renderer, camera);
+    this.waterDepth.render(renderer, camera);
   }
 
   /**

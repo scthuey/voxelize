@@ -87,6 +87,8 @@ export type FarTerrainSharedUniforms = SkyFogInputs &
     | "farCoverMask"
     | "farCover"
     | "farSeam"
+    | "farBlockFromWorld"
+    | "farWorldFromBlock"
   > &
   Pick<
     ShaderLightingUniforms,
@@ -266,6 +268,20 @@ function farCommon(shared: FarTerrainSharedUniforms, u: FarTerrainUniforms) {
   const fog = skyFog(shared);
   const D = CHUNK_DAYLIGHT;
 
+  // The tiles, cover mask, ring and shadows are laid out in blocks. A host
+  // that scales or moves the world (Seek draws blocks half a metre) puts
+  // fragments in other units, so the layer shades in block space and only
+  // its fog, which the chunks measure in world units, goes back out.
+  /** The fragment's position in blocks. */
+  const blockPosition = (): Vec3Node =>
+    shared.farBlockFromWorld.mul(vec4(positionWorld, 1)).xyz;
+  /** The camera in blocks. */
+  const cameraBlock = shared.farBlockFromWorld.mul(vec4(cameraPosition, 1))
+    .xyz as unknown as Vec3Node;
+  /** A point in blocks, back in world units. */
+  const toWorld = (p: Vec3Node): Vec3Node =>
+    shared.farWorldFromBlock.mul(vec4(p, 1)).xyz;
+
   /** Whether a chunk draws real terrain over a world xz. */
   const isCovered = (xz: Vec2Node): BoolNode => {
     const texel = seam.texelAt(xz);
@@ -440,11 +456,12 @@ function farCommon(shared: FarTerrainSharedUniforms, u: FarTerrainUniforms) {
     p: Vec3Node,
     horizontal: FloatNode,
   ): Vec3Node => {
-    const ray = normalize(p.sub(cameraPosition));
+    const at = toWorld(p).toVar("farFogWorld");
+    const ray = normalize(at.sub(cameraPosition));
     const sky = fog.haze(
       color,
       ray,
-      fog.fogFactor(p).mul(shared.cameraSubmersion.oneMinus()),
+      fog.fogFactor(at).mul(shared.cameraSubmersion.oneMinus()),
     );
     const edged = fog.haze(
       sky,
@@ -453,10 +470,12 @@ function farCommon(shared: FarTerrainSharedUniforms, u: FarTerrainUniforms) {
         shared.cameraSubmersion.oneMinus(),
       ),
     );
-    return fog.underwater(edged, p);
+    return fog.underwater(edged, at);
   };
 
   return {
+    blockPosition,
+    cameraBlock,
     seam,
     isCovered,
     coverDiscard,
@@ -530,10 +549,10 @@ export function createFarLandMaterial(
         fadeDither.lessThan(fadeOpacity.oneMinus()),
       ),
     );
-    const p = positionWorld.toVar("farP");
+    const p = common.blockPosition().toVar("farP");
 
     const faceNormal = normalize(cross(dFdx(p), dFdy(p))).toVar("farNormal");
-    If(dot(faceNormal, cameraPosition.sub(p)).lessThan(0), () => {
+    If(dot(faceNormal, common.cameraBlock.sub(p)).lessThan(0), () => {
       faceNormal.assign(faceNormal.negate());
     });
     const normal = faceNormal;
@@ -851,6 +870,7 @@ function farSea(
   common: ReturnType<typeof farCommon>,
 ) {
   const glow = skyGlow(shared);
+  const cameraPosition = common.cameraBlock;
   const W = WATER_OPTICS;
   const R = W.regionalLook;
 
@@ -1171,7 +1191,7 @@ export function createFarWaterMaterial(
   material.lights = false;
   material.depthNode = float(FAR_SEA_PLANE_DEPTH);
   material.fragmentNode = Fn(() => {
-    const p = positionWorld.toVar("farP");
+    const p = common.blockPosition().toVar("farP");
     const horizontal = common.coverDiscard(p);
     const w = u.depthWindow;
     const depthUv = p.xz.sub(w.xy).div(w.z.mul(w.w)).toVar("farDepthUv");
@@ -1222,7 +1242,7 @@ export function createFarSeabedMaterial(
   material.fog = false;
   material.lights = false;
   material.fragmentNode = Fn(() => {
-    const p = positionWorld.toVar("farP");
+    const p = common.blockPosition().toVar("farP");
     const horizontal = common.coverDiscard(p);
     Discard(shared.cameraSubmersion.greaterThan(0.5));
     const albedo = u.seabedColor.mul(FAR_SEABED_COVER);
