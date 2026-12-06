@@ -28,8 +28,11 @@ rigidControls.connect(inputs);
 ## Update Loop
 
 ```javascript title="main.js"
-function animate() {
+function animate(timestamp) {
   requestAnimationFrame(animate);
+
+  // The refresh this frame is drawn for. The engine steps by it.
+  VOXELIZE.setFrameTime(timestamp ?? null);
 
   if (world.isInitialized) {
     world.update(
@@ -40,9 +43,19 @@ function animate() {
     rigidControls.update();
   }
 
-  renderer.render(world, camera);
+  world.renderFrame(renderer, camera, null);
+
+  VOXELIZE.setFrameTime(null);
 }
 ```
+
+`setFrameTime` hands the engine the timestamp the browser gave the callback.
+A callback can start late (a garbage collection, a timer, a burst of network
+messages), and the frame is still drawn for the same refresh. Stepped by that
+refresh's time, the player and the world move one even step a frame; stepped
+by the wall clock, a frame that began 10 ms late moves a frame and a half and
+the next one half a frame, which shows as a stutter at a steady 60 fps.
+Without the call the engine falls back to the wall clock.
 
 Click the canvas to lock the pointer and start moving:
 
@@ -62,7 +75,7 @@ inputs.bind("f", rigidControls.toggleFly);
 
 ```javascript title="main.js"
 import * as VOXELIZE from "@voxelize/core";
-import * as THREE from "three";
+import * as THREE from "three/webgpu";
 
 const canvas = document.getElementById("canvas");
 
@@ -77,7 +90,7 @@ const camera = new THREE.PerspectiveCamera(
   3000
 );
 
-const renderer = new THREE.WebGLRenderer({
+const renderer = new THREE.WebGPURenderer({
   antialias: true,
   powerPreference: "high-performance",
   canvas,
@@ -85,6 +98,8 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(window.devicePixelRatio || 1);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+// Nothing draws until the GPU device is up.
+await renderer.init();
 
 window.addEventListener("resize", () => {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -123,7 +138,7 @@ function animate() {
     rigidControls.update();
   }
 
-  renderer.render(world, camera);
+  world.renderFrame(renderer, camera, null);
 }
 
 async function start() {

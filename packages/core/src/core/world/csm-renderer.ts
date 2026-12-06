@@ -1,4 +1,5 @@
-import * as THREE from "three";
+import { vec4 } from "three/tsl";
+import * as THREE from "three/webgpu";
 import {
   Box3,
   Camera,
@@ -6,23 +7,25 @@ import {
   Frustum,
   Group,
   Matrix4,
-  MeshDepthMaterial,
+  NodeMaterial,
   Object3D,
   OrthographicCamera,
-  RGBADepthPacking,
+  type Renderer,
+  RenderTarget,
   Scene,
+  Sphere,
   Texture,
   UnsignedIntType,
   Vector3,
-  WebGLRenderTarget,
-  WebGLRenderer,
-} from "three";
+} from "three/webgpu";
 
+import { renderClearing } from "./clearing-render";
 import { boundsIntersectSphere } from "./dynamic-caster-bounds";
 import {
   BorrowedCasterScene,
   isMarkedNeverCaster,
   isNonCasterEffect,
+  markShadowView,
 } from "./shadow-casters";
 
 export interface CSMConfig {
@@ -88,7 +91,7 @@ export interface CSMConfig {
 }
 
 interface Cascade {
-  renderTarget: WebGLRenderTarget;
+  renderTarget: RenderTarget;
   camera: OrthographicCamera;
   matrix: Matrix4;
   split: number;
@@ -102,6 +105,23 @@ interface Cascade {
  * before drawing.
  */
 export const ENTITY_SHADOW_DISTANCE = 32;
+
+/**
+ * How far an entity's body reaches from its origin, in blocks, for a caster
+ * much larger than a creature: its `userData.shadowReach`, and 0 for
+ * everything else. The entity shadow distance and a cascade's frustum are
+ * tested against a sphere of this radius about the origin, where a creature
+ * is tested as a point. So a body eighty blocks long casts a moving shadow
+ * where its flank passes the player though its origin is far off; left to
+ * the scene pass like any far entity, it would lay down the shadow of
+ * wherever it was when the cascade was last drawn and leave it there.
+ * The caller's check of whether any entity is worth a refresh must add the
+ * same reach.
+ */
+export function shadowReachOf(entity: Object3D): number {
+  const reach = entity.userData.shadowReach;
+  return typeof reach === "number" && reach > 0 ? reach : 0;
+}
 
 /**
  * Margin added when testing a pool's instance-origin bounds against the
@@ -168,7 +188,7 @@ export class CSMRenderer {
   // stationary cameras have always seen.
   private renderLightDirection = new Vector3(0, -1, 0.3).normalize();
   private frustum = new Frustum();
-  private depthMaterial: MeshDepthMaterial;
+  private depthMaterial: NodeMaterial;
   private lastCameraPosition = new Vector3();
   private lastViewProjection = new Matrix4();
   private isCameraStill = false;
@@ -179,6 +199,13 @@ export class CSMRenderer {
   private lastMainCamera: Camera | null = null;
   private cascadeDirty: boolean[] = [];
   private cascadeNeedsRender: boolean[] = [];
+  /**
+   * Times each cascade's map has been drawn. A shadow in a map moves only
+   * when the map is drawn again, so this over frames is how often shadows
+   * update: every frame of a walk for the near cascade, where the walker's
+   * own shadow falls (see `getDebugState`).
+   */
+  private cascadeDrawCounts: number[] = [];
   private cascadeGeometryStale: boolean[] = [];
   private tempMatrix = new Matrix4();
   private tempVec3 = new Vector3();
@@ -190,8 +217,9 @@ export class CSMRenderer {
   private ledgerFarUnits = 6;
 
   private cascadeFrustum = new Frustum();
+
+  private reachSphere = new Sphere();
   private cascadeMatrix = new Matrix4();
-  private entityBatchScene = new Scene();
   private hiddenObjects: VisibilitySnapshot[] = [];
   private hiddenEntities: VisibilitySnapshot[] = [];
   private activePoolsScratch: Group[] = [];
@@ -199,15 +227,12 @@ export class CSMRenderer {
     Object3D,
     THREE.Material | THREE.Material[]
   >();
-  private originalEntityParents = new Map<Object3D, Object3D | null>();
 
   /**
-   * Draw each near dynamic caster exactly once per near cascade, from a
-   * borrowed caster list, instead of once in the whole-scene pass and again
-   * through a reparented batch (performance audit fix 3). Off restores the
-   * old path verbatim for A/B timing.
+   * Each near dynamic caster draws exactly once per near cascade, from a
+   * borrowed caster list (`renderCascadeCasters`), never once in the
+   * whole-scene pass and again through a reparented batch.
    */
-  private isSingleCasterPass = true;
   private casterBatch = new BorrowedCasterScene();
   private batchCasters: Object3D[] = [];
   private poolSwapStack: Object3D[] = [];
@@ -225,12 +250,10 @@ export class CSMRenderer {
   /** Whether a host's {@link hideNonCasters} is in effect right now. */
   private isHidingNonCasters = false;
   /**
-   * Objects that are never casters at all, whatever the A/B switch says:
-   * hidden by {@link hideNonCasters} even with the exclusion off. See
-   * {@link addNeverCaster}.
+   * Objects that are never casters at all: hidden by
+   * {@link hideNonCasters}. See {@link addNeverCaster}.
    */
   private neverCasters: Object3D[] = [];
-  private isExcludingNonCasters = true;
   private hiddenNonCasters: Object3D[] = [];
 
   private frustumCenter = new Vector3();
@@ -252,12 +275,7 @@ export class CSMRenderer {
   constructor(config: Partial<CSMConfig> = {}) {
     this.config = { ...defaultConfig, ...config };
 
-    this.depthMaterial = new MeshDepthMaterial({
-      depthPacking: RGBADepthPacking,
-      polygonOffset: this.config.isDepthPolygonOffsetEnabled,
-      polygonOffsetFactor: this.config.depthPolygonOffsetFactor,
-      polygonOffsetUnits: this.config.depthPolygonOffsetUnits,
-    });
+    this.depthMaterial = makeCasterDepthMaterial(this.config);
     this.initCascades();
   }
 
@@ -277,12 +295,13 @@ export class CSMRenderer {
     for (let i = 0; i < cascades; i++) {
       const size = i === 0 ? shadowMapSize : farShadowMapSize;
 
-      const renderTarget = new WebGLRenderTarget(size, size, {
+      const renderTarget = new RenderTarget(size, size, {
         depthTexture: new DepthTexture(size, size),
       });
       renderTarget.depthTexture.type = UnsignedIntType;
 
       const camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, 1000);
+      markShadowView(camera);
 
       this.cascades.push({
         renderTarget,
@@ -293,6 +312,7 @@ export class CSMRenderer {
 
       this.cascadeDirty.push(true);
       this.cascadeNeedsRender.push(true);
+      this.cascadeDrawCounts.push(0);
       this.cascadeGeometryStale.push(true);
     }
   }
@@ -303,11 +323,39 @@ export class CSMRenderer {
     this.markAllCascadesDirty();
   }
 
-  private markAllCascadesDirty() {
+  /// Every cascade re-renders on its next shadow pass.
+  markAllCascadesDirty() {
     for (let i = 0; i < this.cascadeDirty.length; i++) {
       this.cascadeDirty[i] = true;
       this.cascadeNeedsRender[i] = true;
     }
+  }
+
+  /**
+   * Makes the next shadow pass draw whatever the light is doing. Faded
+   * shadows (the dusk dip, the sun-to-moon handoff) and a fast-swinging light
+   * skip every cascade draw, which is right in play and wrong in a warmup:
+   * frames drawn to link programs ahead of play then link no depth program,
+   * and every one of them builds together when the shadows come back. The
+   * cascades are refitted to the light as it stands, since the accepted
+   * direction stops following it through the skip.
+   */
+  forceRender() {
+    this.isRenderForced = true;
+    if (this.renderLightDirection.distanceTo(this.lightDirection) > 0.01) {
+      this.lastLightDirection.copy(this.lightDirection);
+      this.renderLightDirection.copy(this.lightDirection);
+      this.markAllCascadesForRender();
+    }
+  }
+
+  private isRenderForced = false;
+
+  private get isShadowSkipped() {
+    return (
+      !this.isRenderForced &&
+      this.currentShadowStrength <= this.config.shadowStrengthRenderFloor
+    );
   }
 
   markAllCascadesForRender() {
@@ -521,11 +569,15 @@ export class CSMRenderer {
       this.frustumCenter,
       this.renderLightDirection,
     );
-    this.lightViewMatrix.lookAt(
-      this.tempLookAtTarget,
-      this.frustumCenter,
-      this.frustumUp,
-    );
+    // `Matrix4.lookAt` builds the light-to-world rotation (its columns are the
+    // light's basis in world space). The snap has to happen in light space,
+    // where x and y are the shadow map's texel axes, so invert it to the
+    // world-to-light view matrix first. Snapping with the lookAt matrix
+    // itself snaps along a mix of the basis vectors, which leaves the grid
+    // off the texels and shimmers shadow edges as the camera moves.
+    this.lightViewMatrix
+      .lookAt(this.tempLookAtTarget, this.frustumCenter, this.frustumUp)
+      .invert();
     this.lightSpaceCenter
       .copy(this.frustumCenter)
       .applyMatrix4(this.lightViewMatrix);
@@ -592,33 +644,6 @@ export class CSMRenderer {
     if (idx !== -1) {
       this.skipShadowObjectsCache.splice(idx, 1);
     }
-  }
-
-  /**
-   * A/B switch for the single caster pass (on by default). Off draws near
-   * entities and pools the old way: once in the whole-scene pass with the
-   * generic depth material (instanced pools in their bind pose) and again,
-   * on entity-refresh frames, through a reparented batch.
-   */
-  setSingleCasterPass(isEnabled: boolean) {
-    this.isSingleCasterPass = isEnabled;
-  }
-
-  get singleCasterPass(): boolean {
-    return this.isSingleCasterPass;
-  }
-
-  /**
-   * A/B switch for {@link hideNonCasters} (on by default). Off draws
-   * see-through scene effects and registered exclusions into every depth
-   * pass, as before the audit.
-   */
-  setNonCasterExclusion(isEnabled: boolean) {
-    this.isExcludingNonCasters = isEnabled;
-  }
-
-  get nonCasterExclusion(): boolean {
-    return this.isExcludingNonCasters;
   }
 
   /**
@@ -690,7 +715,6 @@ export class CSMRenderer {
         child.visible = false;
       }
     }
-    if (!this.isExcludingNonCasters) return;
     for (const object of this.shadowExclusions) {
       if (object.visible) {
         hidden.push(object);
@@ -715,16 +739,35 @@ export class CSMRenderer {
   }
 
   render(
-    renderer: WebGLRenderer,
+    renderer: Renderer,
     scene: Scene,
     entities?: Object3D[],
     maxEntityShadowDistance = ENTITY_SHADOW_DISTANCE,
     instancePools?: Group[],
     poolBounds?: readonly (Box3 | null)[],
   ) {
+    // A fit's matrix is what receivers sample the map with, so the scratch
+    // camera projects as the renderer draws the cascades. three sets a
+    // camera's clip convention on its first draw, and the scratch camera is
+    // never drawn: left at WebGL's (-1..1 depth), every receiver's depth sat
+    // nearer the sun than the map's (0..1) and nothing on the ground was
+    // ever shadowed. Fits made in the other convention are redone.
+    const system = renderer.coordinateSystem;
+    if (system !== undefined && this.fitCamera.coordinateSystem !== system) {
+      this.fitCamera.coordinateSystem = system;
+      this.fitCamera.updateProjectionMatrix();
+      for (const cascade of this.cascades) {
+        cascade.camera.coordinateSystem = system;
+        cascade.camera.updateProjectionMatrix();
+      }
+      this.markAllCascadesDirty();
+    }
+
     // Invisible shadows are not worth a depth pass; marked flags stay put
-    // and drain when the strength comes back.
-    if (this.currentShadowStrength <= this.config.shadowStrengthRenderFloor) {
+    // and drain when the strength comes back (unless `forceRender`).
+    const isSkipped = this.isShadowSkipped;
+    this.isRenderForced = false;
+    if (isSkipped) {
       return;
     }
 
@@ -822,24 +865,9 @@ export class CSMRenderer {
       }
     }
 
-    const isSingleCasterPass = this.isSingleCasterPass;
     const poolOriginalMaterials = this.poolOriginalMaterials;
     poolOriginalMaterials.clear();
     this.arePoolDepthMaterialsSwapped = false;
-    if (
-      !isSingleCasterPass &&
-      this.shouldRenderEntityShadows &&
-      activePools.length > 0
-    ) {
-      for (const pool of activePools) {
-        pool.traverse((child) => {
-          if (child instanceof THREE.Mesh && child.customDepthMaterial) {
-            poolOriginalMaterials.set(child, child.material);
-            child.material = child.customDepthMaterial;
-          }
-        });
-      }
-    }
 
     scene.overrideMaterial = this.depthMaterial;
 
@@ -891,90 +919,19 @@ export class CSMRenderer {
       this.cascadeFrustum.setFromProjectionMatrix(this.cascadeMatrix);
 
       renderer.setRenderTarget(cascade.renderTarget);
-      renderer.clear();
 
-      if (isSingleCasterPass) {
-        this.renderCascadeCasters(
-          renderer,
-          scene,
-          cascade.camera,
-          i < NEAR_CASTER_CASCADES,
-          entities,
-          maxEntityShadowDistance,
-          instancePools,
-          activePools,
-        );
-        this.cascadeNeedsRender[i] = false;
-        if (i > 0) {
-          hasRenderedFarCascade = true;
-        }
-        continue;
-      }
-
-      const hiddenEntities = this.hiddenEntities;
-      hiddenEntities.length = 0;
-      if (i >= 2 && entities) {
-        for (const entity of entities) {
-          if (entity.visible) {
-            hiddenEntities.push({ object: entity, visible: true });
-            entity.visible = false;
-          }
-        }
-      }
-      if (i >= 2 && instancePools) {
-        for (const pool of instancePools) {
-          if (pool.visible) {
-            hiddenEntities.push({ object: pool, visible: true });
-            pool.visible = false;
-          }
-        }
-      }
-
-      renderer.render(scene, cascade.camera);
-
-      for (const { object, visible } of hiddenEntities) {
-        object.visible = visible;
-      }
-
-      if (this.shouldRenderEntityShadows && activePools.length > 0 && i < 2) {
-        scene.overrideMaterial = null;
-        for (const pool of activePools) {
-          renderer.render(pool, cascade.camera);
-        }
-        scene.overrideMaterial = this.depthMaterial;
-      }
-
-      if (this.shouldRenderEntityShadows && entities && i < 2) {
-        const maxDistSq = maxEntityShadowDistance * maxEntityShadowDistance;
-        const originalParents = this.originalEntityParents;
-        originalParents.clear();
-        for (const entity of entities) {
-          if (entity.userData.castsShadow === false) continue;
-          const distSq = entity.position.distanceToSquared(
-            this.lastCameraPosition,
-          );
-          if (distSq >= maxDistSq) continue;
-          if (!this.cascadeFrustum.containsPoint(entity.position)) continue;
-          originalParents.set(entity, entity.parent);
-          this.entityBatchScene.add(entity);
-        }
-        if (this.entityBatchScene.children.length > 0) {
-          this.entityBatchScene.overrideMaterial = this.depthMaterial;
-          renderer.render(this.entityBatchScene, cascade.camera);
-          this.entityBatchScene.overrideMaterial = null;
-          for (const [entity, originalParent] of originalParents) {
-            if (originalParent) {
-              originalParent.add(entity);
-            } else {
-              this.entityBatchScene.remove(entity);
-            }
-          }
-          this.entityBatchScene.children.length = 0;
-          originalParents.clear();
-        }
-      }
-
+      this.renderCascadeCasters(
+        renderer,
+        scene,
+        cascade.camera,
+        i < NEAR_CASTER_CASCADES,
+        entities,
+        maxEntityShadowDistance,
+        instancePools,
+        activePools,
+      );
       this.cascadeNeedsRender[i] = false;
+      this.cascadeDrawCounts[i] += 1;
       if (i > 0) {
         hasRenderedFarCascade = true;
       }
@@ -1014,7 +971,7 @@ export class CSMRenderer {
    * bind-pose pool silhouettes changes.
    */
   private renderCascadeCasters(
-    renderer: WebGLRenderer,
+    renderer: Renderer,
     scene: Scene,
     camera: OrthographicCamera,
     isNearCascade: boolean,
@@ -1040,9 +997,17 @@ export class CSMRenderer {
         const entity = entities[e];
         if (!entity.visible) continue;
         if (isNearCascade && entity.userData.castsShadow !== false) {
+          const reach = shadowReachOf(entity);
           const isNear =
-            entity.position.distanceToSquared(this.lastCameraPosition) <
-              maxDistSq && this.cascadeFrustum.containsPoint(entity.position);
+            reach > 0
+              ? entity.position.distanceToSquared(this.lastCameraPosition) <
+                  (maxEntityShadowDistance + reach) ** 2 &&
+                this.cascadeFrustum.intersectsSphere(
+                  this.reachSphere.set(entity.position, reach),
+                )
+              : entity.position.distanceToSquared(this.lastCameraPosition) <
+                  maxDistSq &&
+                this.cascadeFrustum.containsPoint(entity.position);
           // Out of reach: left to the scene pass, as it always was.
           if (!isNear) continue;
           casters.push(entity);
@@ -1062,7 +1027,13 @@ export class CSMRenderer {
       }
     }
 
-    renderer.render(scene, camera);
+    // The cascade starts empty: cleared by this pass's own load ops, not a
+    // pass of its own before it.
+    renderClearing(renderer, scene, camera, {
+      color: true,
+      depth: true,
+      stencil: true,
+    });
 
     for (let h = 0; h < hidden.length; h++) {
       hidden[h].object.visible = hidden[h].visible;
@@ -1107,7 +1078,7 @@ export class CSMRenderer {
   private shouldRenderEntityShadows = false;
 
   markCascadesForEntityRender() {
-    if (this.currentShadowStrength <= this.config.shadowStrengthRenderFloor) {
+    if (this.isShadowSkipped) {
       this.shouldRenderEntityShadows = false;
       return;
     }
@@ -1168,14 +1139,40 @@ export class CSMRenderer {
    * shader warmup compiles it against each kind of caster (plain, instanced,
    * batched) so no depth program is built on a frame the player sees.
    */
-  get casterDepthMaterial(): MeshDepthMaterial {
+  /**
+   * The clip-space convention the cascade cameras project with (three sets
+   * it to the renderer's on first draw), for depth spans measured in the
+   * stored map.
+   */
+  get cascadeCoordinateSystem() {
+    return this.cascades[0]?.camera.coordinateSystem;
+  }
+
+  get casterDepthMaterial(): NodeMaterial {
     return this.depthMaterial;
+  }
+
+  /**
+   * What a cascade draws its casters with, beyond the target: an
+   * orthographic camera (a pipeline is keyed by the camera's kind), the
+   * world scene for the static pass, and `casterScene` for the casters a
+   * near cascade draws from its borrowed list.
+   */
+  get casterView(): { camera: OrthographicCamera; casterScene: Scene } | null {
+    const camera = this.cascades[0]?.camera;
+    return camera ? { camera, casterScene: this.casterBatch.scene } : null;
+  }
+
+  /** A cascade's target: what a caster's depth pipeline is built for. */
+  get casterTarget(): RenderTarget | null {
+    return this.cascades[0]?.renderTarget ?? null;
   }
 
   getDebugState(): {
     isCameraStill: boolean;
     cascadeDirty: boolean[];
     cascadeNeedsRender: boolean[];
+    cascadeDrawCounts: number[];
     currentShadowStrength: number;
     lastFrameLightSwing: number;
     lastLightSwingPerSecond: number;
@@ -1185,6 +1182,7 @@ export class CSMRenderer {
       isCameraStill: this.isCameraStill,
       cascadeDirty: [...this.cascadeDirty],
       cascadeNeedsRender: [...this.cascadeNeedsRender],
+      cascadeDrawCounts: [...this.cascadeDrawCounts],
       currentShadowStrength: this.currentShadowStrength,
       lastFrameLightSwing: this.lastFrameLightSwing,
       lastLightSwingPerSecond: this.lastLightSwingPerSecond,
@@ -1212,4 +1210,21 @@ export class CSMRenderer {
     this.depthMaterial.dispose();
     this.cascades = [];
   }
+}
+
+/**
+ * What every static caster draws into a cascade with: depth alone (the
+ * chunk shading reads the cascade's depth texture), no colour written,
+ * lifted off the receiver by the configured polygon offset.
+ */
+function makeCasterDepthMaterial(config: CSMConfig): NodeMaterial {
+  const material = new NodeMaterial();
+  material.name = "voxelize-csm-depth";
+  material.fragmentNode = vec4(0);
+  material.colorWrite = false;
+  material.fog = false;
+  material.polygonOffset = config.isDepthPolygonOffsetEnabled;
+  material.polygonOffsetFactor = config.depthPolygonOffsetFactor;
+  material.polygonOffsetUnits = config.depthPolygonOffsetUnits;
+  return material;
 }

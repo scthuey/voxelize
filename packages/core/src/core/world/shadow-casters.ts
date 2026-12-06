@@ -1,4 +1,13 @@
-import { Camera, Material, Object3D, Scene, WebGLRenderer } from "three";
+import {
+  type BufferGeometry,
+  Camera,
+  InstancedMesh,
+  Material,
+  Mesh,
+  Object3D,
+  Scene,
+  Renderer,
+} from "three/webgpu";
 
 /**
  * Draws a list of casters that live elsewhere in the scene graph, without
@@ -21,6 +30,23 @@ import { Camera, Material, Object3D, Scene, WebGLRenderer } from "three";
  * subtree to be refreshed (`refreshMatrices`), as a pass that draws casters
  * alone must when nothing walked the graph this frame.
  */
+const shadowViews = new WeakSet<Camera>();
+
+/**
+ * Marks a camera that draws shadow depth (a sun cascade, a torch's face).
+ * GPU-drawn terrain keeps a packed list of its own for such views, so the
+ * main view's list outlives a cascade drawn between two frames of it.
+ */
+export function markShadowView<T extends Camera>(camera: T): T {
+  shadowViews.add(camera);
+  return camera;
+}
+
+/** Whether `camera` was marked with {@link markShadowView}. */
+export function isShadowView(camera: Camera): boolean {
+  return shadowViews.has(camera);
+}
+
 export class BorrowedCasterScene {
   readonly scene = new Scene();
 
@@ -41,7 +67,7 @@ export class BorrowedCasterScene {
    * a scratch scene that updates itself) used to do.
    */
   render(
-    renderer: WebGLRenderer,
+    renderer: Renderer,
     camera: Camera,
     casters: Object3D[],
     overrideMaterial: Material | null,
@@ -53,11 +79,54 @@ export class BorrowedCasterScene {
     }
     this.scene.children = casters;
     this.scene.overrideMaterial = overrideMaterial;
+    // Into the target as it is: the casters join what the pass drew before
+    // them (a cascade's whole static world). A render that cleared first
+    // left a near cascade holding these casters alone, and no terrain, tree
+    // or house shadowed anything near the player.
+    const autoClear = renderer.autoClear;
+    renderer.autoClear = false;
     try {
       renderer.render(this.scene, camera);
     } finally {
+      renderer.autoClear = autoClear;
       this.scene.children = this.ownChildren;
       this.scene.overrideMaterial = null;
+    }
+  }
+
+  /**
+   * Build what {@link render} would draw `casters` with into the current
+   * render target, for a load warmup. Not through the override itself:
+   * three copies each caster's values (its position node, alpha test,
+   * transparency) onto the one override material as it walks a pass, and a
+   * compile builds the draws after the walk, when the override holds the
+   * last caster's values, so every draw was keyed as that one. Each kind of
+   * caster draws instead with a clone of the override carrying its values,
+   * on a stand-in that shares its geometry and has no draw hook (a GPU
+   * terrain bucket's culls its sections). Resolves once they are built.
+   */
+  async compile(
+    renderer: Renderer,
+    camera: Camera,
+    casters: Object3D[],
+    overrideMaterial: Material,
+    ownDepthPools: Object3D[] = [],
+  ): Promise<void> {
+    const standIns = overrideStandIns(casters, overrideMaterial);
+    const own = ownDepthStandIns(ownDepthPools);
+    const objects = [...standIns.objects, ...own];
+    if (objects.length === 0) return;
+    this.scene.children = objects;
+    try {
+      await renderer.compileAsync(this.scene, camera);
+    } finally {
+      this.scene.children = this.ownChildren;
+      standIns.dispose();
+      for (const standIn of own) {
+        if ((standIn as InstancedMesh).isInstancedMesh) {
+          (standIn as InstancedMesh).dispose();
+        }
+      }
     }
   }
 }
@@ -112,4 +181,157 @@ export function isNonCasterEffect(object: Object3D): boolean {
     return material.length > 0 && material.every(isNonCasterMaterial);
   }
   return isNonCasterMaterial(material);
+}
+
+type OverrideSource = Material & {
+  positionNode?: { isNode?: boolean } | null;
+  alphaMap?: unknown;
+  displacementMap?: unknown;
+  displacementScale?: number;
+  displacementBias?: number;
+  transmission?: number;
+  transmissionNode?: { isNode?: boolean } | null;
+  backdropNode?: { isNode?: boolean } | null;
+};
+
+/** What three's `renderObject` writes onto an override before keying a draw. */
+function overrideValues(source: OverrideSource) {
+  return {
+    ...(source.positionNode?.isNode
+      ? { positionNode: source.positionNode }
+      : {}),
+    _alphaTest: source.alphaTest,
+    alphaMap: source.alphaMap,
+    displacementMap: source.displacementMap,
+    displacementScale: source.displacementScale,
+    displacementBias: source.displacementBias,
+    transparent:
+      source.transparent ||
+      (source.transmission ?? 0) > 0 ||
+      (source.transmissionNode && source.transmissionNode.isNode) ||
+      (source.backdropNode && source.backdropNode.isNode),
+  };
+}
+
+/** A geometry's vertex layout, which a draw's pipeline is keyed by. */
+function layoutOf(geometry: BufferGeometry) {
+  const attributes = Object.entries(geometry.attributes)
+    .map(
+      ([name, a]) =>
+        `${name}:${a.itemSize}:${(a as { array?: object }).array?.constructor.name}:${a.normalized}`,
+    )
+    .join(",");
+  return `${geometry.index ? "i" : "-"}|${attributes}`;
+}
+
+/**
+ * One stand-in per kind of caster under `casters` (a vertex layout, an
+ * object kind, the override values its material gives), each drawing with
+ * a clone of `overrideMaterial` carrying those values: what a pass drawing
+ * `casters` with that override builds pipelines for.
+ */
+export function overrideStandIns(
+  casters: Object3D[],
+  overrideMaterial: Material,
+): { objects: Object3D[]; dispose(): void } {
+  const objects: Object3D[] = [];
+  const clones = new Map<string, Material>();
+  const seen = new Set<string>();
+  // A caster named here draws even while hidden: a GPU terrain bucket
+  // stays hidden until its culls are built, and draws in every pass after.
+  const visit = (object: Object3D, isNamed: boolean) => {
+    if ((!object.visible && !isNamed) || isMarkedNeverCaster(object)) return;
+    const mesh = object as Mesh;
+    const source = mesh.material as OverrideSource | OverrideSource[] | undefined;
+    if (mesh.isMesh && mesh.geometry && source && !Array.isArray(source)) {
+      const isCaster =
+        source.allowOverride === true && source.userData?.skipShadow !== true;
+      // A batched page draws its own instance list, and a skinned mesh its
+      // own bones (neither is a caster here): left to their first draw.
+      const other = mesh as { isBatchedMesh?: boolean; isSkinnedMesh?: boolean };
+      const kind =
+        other.isBatchedMesh || other.isSkinnedMesh
+          ? null
+          : (mesh as InstancedMesh).isInstancedMesh
+            ? "instanced"
+            : "mesh";
+      if (isCaster && kind) {
+        const values = overrideValues(source);
+        const valuesKey = [
+          (values.positionNode as { id?: number } | undefined)?.id ?? "-",
+          values._alphaTest > 0,
+          !!values.alphaMap,
+          !!values.displacementMap,
+          String(values.transparent),
+        ].join("|");
+        const key = `${kind}|${layoutOf(mesh.geometry)}|${valuesKey}|${mesh.receiveShadow}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          let clone = clones.get(valuesKey);
+          if (!clone) {
+            clone = Object.assign(overrideMaterial.clone(), values);
+            clones.set(valuesKey, clone);
+          }
+          const standIn =
+            kind === "instanced"
+              ? new InstancedMesh(mesh.geometry, clone, 1)
+              : new Mesh(mesh.geometry, clone);
+          const colors = (mesh as InstancedMesh).instanceColor;
+          // A per-instance colour is a vertex stream of its own, in the key.
+          if (kind === "instanced" && colors) {
+            (standIn as InstancedMesh).instanceColor = colors;
+          }
+          standIn.name = mesh.name;
+          standIn.frustumCulled = false;
+          standIn.receiveShadow = mesh.receiveShadow;
+          standIn.userData = mesh.userData;
+          objects.push(standIn);
+        }
+      }
+    }
+    for (const child of object.children) visit(child, false);
+  };
+  for (const caster of casters) visit(caster, true);
+  return {
+    objects,
+    dispose() {
+      for (const clone of clones.values()) clone.dispose();
+      for (const standIn of objects) {
+        if ((standIn as InstancedMesh).isInstancedMesh) {
+          (standIn as InstancedMesh).dispose();
+        }
+      }
+    },
+  };
+}
+
+/**
+ * One stand-in per kind of pool mesh under `pools` drawing with its own
+ * depth material (`customDepthMaterial`), as a shadow frame draws a pool:
+ * swapped onto that material, which no override replaces.
+ */
+export function ownDepthStandIns(pools: Object3D[]): Object3D[] {
+  const objects: Object3D[] = [];
+  const seen = new Set<string>();
+  for (const pool of pools) {
+    pool.traverse((child) => {
+      const mesh = child as Mesh;
+      const depth = mesh.customDepthMaterial;
+      if (!mesh.isMesh || !mesh.geometry || !depth) return;
+      const isInstanced = (mesh as InstancedMesh).isInstancedMesh === true;
+      const colors = isInstanced ? (mesh as InstancedMesh).instanceColor : null;
+      const key = `${depth.id}|${isInstanced}|${!!colors}|${layoutOf(mesh.geometry)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const standIn = isInstanced
+        ? new InstancedMesh(mesh.geometry, depth, 1)
+        : new Mesh(mesh.geometry, depth);
+      if (colors) (standIn as InstancedMesh).instanceColor = colors;
+      standIn.name = mesh.name;
+      standIn.frustumCulled = false;
+      standIn.userData = mesh.userData;
+      objects.push(standIn);
+    });
+  }
+  return objects;
 }

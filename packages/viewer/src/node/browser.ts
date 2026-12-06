@@ -70,12 +70,19 @@ export class HeadlessBrowser {
     this.launching ??= (async () => {
       const puppeteer = await loadPuppeteer();
       fs.mkdirSync(path.dirname(this.logFile), { recursive: true });
-      const lowered = this.lowPriorityExecutable(puppeteer.executablePath());
+      const lowered = this.lowPriorityExecutable(
+        await puppeteer.executablePath(),
+      );
       const browser = await puppeteer.launch({
         headless: true,
         ...(lowered ? { executablePath: lowered } : {}),
         args: [
-          "--no-sandbox",
+          ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+          // The viewer draws with WebGPU (WebGL 2 is its fallback).
+          "--enable-unsafe-webgpu",
+          ...(process.platform === "linux"
+            ? ["--enable-features=Vulkan", "--use-angle=vulkan"]
+            : []),
           "--enable-webgl",
           "--ignore-gpu-blocklist",
           "--enable-gpu-rasterization",

@@ -139,15 +139,24 @@ impl WsSender {
 
     /// Route this socket's unreliable traffic through `rtc` from now on.
     pub fn attach_rtc(&self, rtc: mpsc::UnboundedSender<Vec<u8>>) {
-        *self.rtc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(rtc);
+        *self
+            .rtc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(rtc);
     }
 
     /// Stop using `rtc`, if it is still the attached channel: a channel that
     /// fails after a newer one was attached must not take the newer one
     /// with it.
     pub fn detach_rtc(&self, rtc: &mpsc::UnboundedSender<Vec<u8>>) {
-        let mut slot = self.rtc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref().is_some_and(|current| current.same_channel(rtc)) {
+        let mut slot = self
+            .rtc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.same_channel(rtc))
+        {
             *slot = None;
         }
     }
@@ -934,6 +943,17 @@ impl Server {
             }
         }
 
+        // Voice is a stream of small packets, fifty a second from each
+        // speaker. Through the world's bounded mailbox one long tick of them
+        // would crowd out the sender's own requests, so they wait for the
+        // next tick beside the position packets, on a lane of their own.
+        if data.r#type == MessageType::Voice as i32 {
+            if let Some(inbound) = self.world_inbound_state.get(&world_name) {
+                inbound.voice().push(id, data);
+                return None;
+            }
+        }
+
         if let Some(world) = self.get_world_mut(&world_name) {
             if data.r#type == MessageType::Chat as i32 {
                 if let Some(mut fields) = perf::chat_fields(&data) {
@@ -1018,7 +1038,11 @@ impl Server {
 
     /// The socket and token of `id`'s session in `world`: the lane a
     /// secondary channel (WebRTC) opened for that world attaches to.
-    pub(crate) fn world_session(&self, id: &str, world: Option<&str>) -> Option<(WsSender, String)> {
+    pub(crate) fn world_session(
+        &self,
+        id: &str,
+        world: Option<&str>,
+    ) -> Option<(WsSender, String)> {
         let token = match world {
             Some(world) => self.member_token(id, world)?,
             None => self.resolve_session(id, None).ok().flatten()?,
@@ -1159,7 +1183,10 @@ impl Server {
 
         if let Some(replaced) = replaced {
             if let Some(old) = self.sessions.remove(&replaced) {
-                info!("Kicking duplicate session of {} in world {}", id, json.world);
+                info!(
+                    "Kicking duplicate session of {} in world {}",
+                    id, json.world
+                );
                 let _ = old.sender.send(encode_message(
                     &Message::new(&MessageType::Error)
                         .text("Another session connected with your account.")

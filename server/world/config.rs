@@ -126,6 +126,19 @@ pub struct WorldConfig {
     /// waits it out instead of losing the save. Only applies if `saving` is true.
     pub max_save_retries: usize,
 
+    /// How long a chunk must sit outside every client's interest (plus its
+    /// light ring) before the server lets it go, in milliseconds. A chunk that
+    /// comes back is read from disk or generated again, so this trades memory
+    /// for the cost of a revisit. `0` keeps every chunk for the life of the
+    /// world. Default is 60 seconds.
+    pub chunk_eviction_idle_ms: u64,
+
+    /// Resident chunks past which idle chunks are let go oldest first without
+    /// waiting out `chunk_eviction_idle_ms`. Chunks a client can see, edits not
+    /// yet on disk and work in flight are never evicted, so this is a backstop,
+    /// not a hard limit. `0` disables it. Default is 4096 (about 2 GB).
+    pub max_resident_chunks: usize,
+
     /// The amount of ticks per day. Default is 24000 ticks.
     pub time_per_day: u64,
 
@@ -282,6 +295,15 @@ pub struct WorldConfig {
     /// so games opt into this knowingly.
     pub peer_visible_radius: Option<f32>,
 
+    /// How far, in blocks, a player's voice carries: where a listener's
+    /// distance falloff reaches silence. The world relays a speaker's frames
+    /// to the clients standing within this distance plus a small margin (see
+    /// `world::voice`). `None` (default) turns voice off: no frame is
+    /// relayed and every client's voice state stays off. Clients read it
+    /// from the INIT options (`voiceRange`) to know whether to offer voice
+    /// and where their falloff must end.
+    pub voice_range: Option<f32>,
+
     /// Opt-in deterministic fixed-step simulation. `None` (default) keeps the
     /// world on today's exact wall-clock cadence — the `Server` run_interval
     /// delivers ticks and each drives one dispatch, unchanged. `Some(..)` runs
@@ -324,6 +346,27 @@ impl WorldConfig {
 }
 
 /// Unbounded by default: no join cap is enforced unless a world opts in.
+/// Names a directory every relative save directory is moved under. A second
+/// server process on the same checkout (a private test instance beside the
+/// one people play on) sets it, so the two never write into each other's
+/// worlds. Unset, save directories are used exactly as configured.
+pub const SAVE_ROOT_ENV: &str = "VOXELIZE_SAVE_ROOT";
+
+/// `dir` under `root`, unless there is no root, no directory, or the
+/// directory is absolute already.
+fn rooted_save_dir(dir: String, root: Option<&std::ffi::OsStr>) -> String {
+    let Some(root) = root.filter(|root| !root.is_empty()) else {
+        return dir;
+    };
+    if dir.is_empty() || std::path::Path::new(&dir).is_absolute() {
+        return dir;
+    }
+    std::path::Path::new(root)
+        .join(&dir)
+        .to_string_lossy()
+        .into_owned()
+}
+
 const DEFAULT_MAX_CLIENT: usize = usize::MAX;
 const DEFAULT_CHUNK_SIZE: usize = 16;
 const DEFAULT_SUB_CHUNKS: usize = 8;
@@ -364,6 +407,8 @@ const DEFAULT_MAX_SAVES_PER_TICK: usize = 2;
 /// of ticks, so a save that still cannot read its chunk a full second later
 /// (at the nominal 60Hz tick) is wedged rather than merely waiting.
 const DEFAULT_MAX_SAVE_RETRIES: usize = 60;
+const DEFAULT_CHUNK_EVICTION_IDLE_MS: u64 = 60_000;
+const DEFAULT_MAX_RESIDENT_CHUNKS: usize = 4096;
 const DEFAULT_TICKS_PER_DAY: u64 = 24000;
 const DEFAULT_WATER_LEVEL: usize = 86;
 const DEFAULT_SEED: u32 = 123123123;
@@ -422,6 +467,8 @@ pub struct WorldConfigBuilder {
     max_response_per_tick: usize,
     max_saves_per_tick: usize,
     max_save_retries: usize,
+    chunk_eviction_idle_ms: u64,
+    max_resident_chunks: usize,
     time_per_day: u64,
     water_level: usize,
     seed: u32,
@@ -457,6 +504,7 @@ pub struct WorldConfigBuilder {
     entity_motion_max_age_ms: u64,
     entity_flush_base_bytes_per_tick: usize,
     peer_visible_radius: Option<f32>,
+    voice_range: Option<f32>,
     fixed_timestep: Option<FixedStepConfig>,
     lag_comp: Option<LagCompConfig>,
 }
@@ -496,6 +544,8 @@ impl WorldConfigBuilder {
             max_response_per_tick: DEFAULT_MAX_RESPONSE_PER_TICK,
             max_saves_per_tick: DEFAULT_MAX_SAVES_PER_TICK,
             max_save_retries: DEFAULT_MAX_SAVE_RETRIES,
+            chunk_eviction_idle_ms: DEFAULT_CHUNK_EVICTION_IDLE_MS,
+            max_resident_chunks: DEFAULT_MAX_RESIDENT_CHUNKS,
             time_per_day: DEFAULT_TICKS_PER_DAY,
             water_level: DEFAULT_WATER_LEVEL,
             seed: DEFAULT_SEED,
@@ -523,6 +573,7 @@ impl WorldConfigBuilder {
             entity_motion_max_age_ms: DEFAULT_ENTITY_MOTION_MAX_AGE_MS,
             entity_flush_base_bytes_per_tick: DEFAULT_ENTITY_FLUSH_BASE_BYTES_PER_TICK,
             peer_visible_radius: None,
+            voice_range: None,
             fixed_timestep: None,
             lag_comp: None,
         }
@@ -734,6 +785,20 @@ impl WorldConfigBuilder {
         self
     }
 
+    /// Configure how long a chunk nobody is near stays resident before it is
+    /// evicted, in milliseconds. `0` never evicts. Default is 60 seconds.
+    pub fn chunk_eviction_idle_ms(mut self, chunk_eviction_idle_ms: u64) -> Self {
+        self.chunk_eviction_idle_ms = chunk_eviction_idle_ms;
+        self
+    }
+
+    /// Configure the resident chunk count past which idle chunks are evicted
+    /// without waiting out the idle time. `0` disables it. Default is 4096.
+    pub fn max_resident_chunks(mut self, max_resident_chunks: usize) -> Self {
+        self.max_resident_chunks = max_resident_chunks;
+        self
+    }
+
     /// Configure the amount of ticks per day. Default is 24000 ticks.
     pub fn time_per_day(mut self, time_per_day: u64) -> Self {
         self.time_per_day = time_per_day;
@@ -879,6 +944,13 @@ impl WorldConfigBuilder {
         self
     }
 
+    /// Turns proximity voice on with a range in blocks, or off with `None`
+    /// (the default). See [`WorldConfig::voice_range`].
+    pub fn voice_range(mut self, voice_range: Option<f32>) -> Self {
+        self.voice_range = voice_range;
+        self
+    }
+
     /// Opt into (or out of) the deterministic fixed-step tick. `None` (default)
     /// leaves the world on today's wall-clock cadence; `Some(..)` runs the
     /// accumulator + determinism rules. Validated at [`Self::build`].
@@ -910,6 +982,12 @@ impl WorldConfigBuilder {
             panic!("Save directory shouldn't be used unless `config.save` is set to true!");
         }
 
+        let save_root = std::env::var_os(SAVE_ROOT_ENV);
+        let save_dir = rooted_save_dir(self.save_dir, save_root.as_deref());
+        let chat_log_dir = self
+            .chat_log_dir
+            .map(|dir| rooted_save_dir(dir, save_root.as_deref()));
+
         let entity_visible_radius = if self.entity_visible_radius > 0.0 {
             self.entity_visible_radius
         } else {
@@ -928,6 +1006,20 @@ impl WorldConfigBuilder {
         if let Some(peer_visible_radius) = self.peer_visible_radius {
             if peer_visible_radius <= 0.0 {
                 panic!("Peer visible radius must be positive (or None for unlimited).");
+            }
+        }
+
+        if let Some(voice_range) = self.voice_range {
+            if !voice_range.is_finite() || voice_range <= 0.0 {
+                panic!("Voice range must be positive and finite (or None for no voice).");
+            }
+            // A peer the client is never told about has no position to hear
+            // the voice from.
+            if self
+                .peer_visible_radius
+                .is_some_and(|peer_visible_radius| voice_range > peer_visible_radius)
+            {
+                panic!("Voice range must not exceed the peer visible radius.");
             }
         }
 
@@ -1000,6 +1092,8 @@ impl WorldConfigBuilder {
             max_response_per_tick: self.max_response_per_tick,
             max_saves_per_tick: self.max_saves_per_tick,
             max_save_retries: self.max_save_retries,
+            chunk_eviction_idle_ms: self.chunk_eviction_idle_ms,
+            max_resident_chunks: self.max_resident_chunks,
             time_per_day: self.time_per_day,
             water_level: self.water_level,
             seed: self.seed,
@@ -1040,11 +1134,11 @@ impl WorldConfigBuilder {
             client_collision_repulsion: self.client_collision_repulsion,
             terrain: self.terrain,
             saving: self.saving,
-            save_dir: self.save_dir,
+            save_dir,
             save_interval: self.save_interval,
             command_symbol: self.command_symbol,
             chat_history_capacity: self.chat_history_capacity,
-            chat_log_dir: self.chat_log_dir,
+            chat_log_dir,
             save_entities: self.save_entities,
             save_pristine_chunks: self.save_pristine_chunks,
             client_only_meshing: self.client_only_meshing,
@@ -1055,10 +1149,42 @@ impl WorldConfigBuilder {
             entity_motion_max_age_ms: self.entity_motion_max_age_ms,
             entity_flush_base_bytes_per_tick: self.entity_flush_base_bytes_per_tick,
             peer_visible_radius: self.peer_visible_radius,
+            voice_range: self.voice_range,
             fixed_timestep: self.fixed_timestep,
             lag_comp: self.lag_comp,
             far_terrain: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod save_root_tests {
+    use super::rooted_save_dir;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn without_a_root_a_save_dir_is_left_as_configured() {
+        assert_eq!(rooted_save_dir("worlds/hub".to_owned(), None), "worlds/hub");
+        assert_eq!(
+            rooted_save_dir("worlds/hub".to_owned(), Some(OsStr::new(""))),
+            "worlds/hub"
+        );
+    }
+
+    #[test]
+    fn a_root_moves_relative_save_dirs_and_nothing_else() {
+        let root = Some(OsStr::new("/tmp/instance-7"));
+        assert_eq!(
+            rooted_save_dir("worlds/hub".to_owned(), root),
+            "/tmp/instance-7/worlds/hub"
+        );
+        // An unsaved world has no directory to move.
+        assert_eq!(rooted_save_dir(String::new(), root), "");
+        // A test's own temp directory is absolute and stays where it is.
+        assert_eq!(
+            rooted_save_dir("/var/tmp/case".to_owned(), root),
+            "/var/tmp/case"
+        );
     }
 }
 

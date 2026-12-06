@@ -10,13 +10,15 @@ import {
   PerspectiveCamera,
   Quaternion,
   Vector3,
-} from "three";
+} from "three/webgpu";
 
 import { Arm, Character } from "../libs";
+import { frameNow, frameStep } from "../libs/frame-clock";
 import { Coords3 } from "../types";
 import { ChunkUtils } from "../utils";
 
 import { findLedgeTop, planAutoJump } from "./auto-jump";
+import { installAutomationPointerLock } from "./automation-pointer-lock";
 import { Inputs } from "./inputs";
 import { NetIntercept } from "./network";
 import { StepEyeSmoother } from "./step-smoothing";
@@ -769,6 +771,8 @@ export class RigidControls extends EventEmitter implements NetIntercept {
       throw new Error("RigidControls: World is required.");
     }
 
+    installAutomationPointerLock(domElement.ownerDocument);
+
     this.camera = camera;
     this.world = world;
     this.domElement = domElement;
@@ -861,8 +865,8 @@ export class RigidControls extends EventEmitter implements NetIntercept {
    */
   update = () => {
     // Normalize the delta
-    this.timer.update();
-    const delta = Math.min(0.1, this.timer.getDelta());
+    this.timer.update(frameNow());
+    const delta = frameStep(this.timer.getDelta(), 0.1);
 
     this.object.quaternion.slerp(this.quaternion, this.options.rotationLerp);
 

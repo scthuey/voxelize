@@ -19,24 +19,37 @@ fn opaque_lava_does_not_erase_the_stone_wall_above_its_lowered_surface() {
     ]);
     registry.build_cache();
     for dir in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]] {
-        let space = SparseSpace::new(&[
-            ((0, 0, 0), (1, 0)),
-            ((dir[0], dir[1], dir[2]), (2, 0)),
-        ]);
+        let space = SparseSpace::new(&[((0, 0, 0), (1, 0)), ((dir[0], dir[1], dir[2]), (2, 0))]);
         let meshes = mesh_space_greedy(&[0, 0, 0], &[1, 1, 1], &space, &registry);
-        assert_eq!(meshes.iter().map(|g| g.indices.len()).sum::<usize>(), 36,
-            "lava must not cull stone at {dir:?}");
+        assert_eq!(
+            meshes.iter().map(|g| g.indices.len()).sum::<usize>(),
+            36,
+            "lava must not cull stone at {dir:?}"
+        );
         // The real failure occurs below an overhanging lip: every other
         // neighbour is solid, so the whole-voxel shortcut also needs to
         // recognize the air strip above the fluid surface.
         let mut cells = vec![((0, 0, 0), (1, 0))];
-        for side in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
-            cells.push(((side[0], side[1], side[2]), (if side == dir { 2 } else { 1 }, 0)));
+        for side in [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ] {
+            cells.push((
+                (side[0], side[1], side[2]),
+                (if side == dir { 2 } else { 1 }, 0),
+            ));
         }
         let enclosed = SparseSpace::new(&cells);
         let meshes = mesh_space_greedy(&[0, 0, 0], &[1, 1, 1], &enclosed, &registry);
-        assert_eq!(meshes.iter().map(|g| g.indices.len()).sum::<usize>(), 6,
-            "buried bank still needs its exposed face at {dir:?}");
+        assert_eq!(
+            meshes.iter().map(|g| g.indices.len()).sum::<usize>(),
+            6,
+            "buried bank still needs its exposed face at {dir:?}"
+        );
     }
 }
 
@@ -109,7 +122,10 @@ fn rotated_solid_keeps_exposed_faces_and_culls_only_its_actual_neighbors() {
     let mut solid = plain_block(1, "Rotating block");
     solid.is_opaque = true;
     solid.y_rotatable = true;
-    solid.faces = six_faces();
+    // Drawn face by face (it turns), so its faces need the corners a block
+    // built by the server gets: what a neighbour is hidden by is what it
+    // draws.
+    solid.faces = cube_faces();
     let air = Block {
         is_empty: true,
         aabbs: vec![],
@@ -122,13 +138,30 @@ fn rotated_solid_keeps_exposed_faces_and_culls_only_its_actual_neighbors() {
         let mut space = SparseSpace::new(&[((0, 0, 0), (1, 0))]);
         space.rotation = rotation.clone();
         let meshes = mesh_space_greedy(&[0, 0, 0], &[1, 1, 1], &space, &registry);
-        assert_eq!(meshes.iter().map(|g| g.indices.len()).sum::<usize>(), 36,
-            "quarter turn {quarter} must retain all six exposed faces");
+        assert_eq!(
+            meshes.iter().map(|g| g.indices.len()).sum::<usize>(),
+            36,
+            "quarter turn {quarter} must retain all six exposed faces"
+        );
         // Only one neighbor is air. A translated normal can point at self
         // or a diagonal, either erasing that face or leaking a buried one.
-        for opening in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+        for opening in [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ] {
             let mut cells = vec![((0, 0, 0), (1, 0))];
-            for side in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+            for side in [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ] {
                 if side != opening {
                     cells.push(((side[0], side[1], side[2]), (1, 0)));
                 }
@@ -136,8 +169,11 @@ fn rotated_solid_keeps_exposed_faces_and_culls_only_its_actual_neighbors() {
             let mut space = SparseSpace::new(&cells);
             space.rotation = rotation.clone();
             let meshes = mesh_space_greedy(&[0, 0, 0], &[1, 1, 1], &space, &registry);
-            assert_eq!(meshes.iter().map(|g| g.indices.len()).sum::<usize>(), 6,
-                "quarter turn {quarter} must leave only its {opening:?} face exposed");
+            assert_eq!(
+                meshes.iter().map(|g| g.indices.len()).sum::<usize>(),
+                6,
+                "quarter turn {quarter} must leave only its {opening:?} face exposed"
+            );
         }
     }
 }
@@ -196,8 +232,12 @@ fn standalone_faces_between_same_blocks_stop_at_their_depth() {
     // Five leaves along x, depth 1: only faces with one leaf before either
     // end of the line are meshed, from both sides of each plane.
     let (leaf, registry, space) = leaf_line(1);
-    let toward_px: Vec<_> = (-2..=1).filter(|&x| renders(&leaf, &registry, &space, x, 1)).collect();
-    let toward_nx: Vec<_> = (-1..=2).filter(|&x| renders(&leaf, &registry, &space, x, -1)).collect();
+    let toward_px: Vec<_> = (-2..=1)
+        .filter(|&x| renders(&leaf, &registry, &space, x, 1))
+        .collect();
+    let toward_nx: Vec<_> = (-1..=2)
+        .filter(|&x| renders(&leaf, &registry, &space, x, -1))
+        .collect();
     assert_eq!(toward_px, vec![-2, 1]);
     assert_eq!(toward_nx, vec![-1, 2]);
     // The ends of the line still face the air.
@@ -237,8 +277,14 @@ fn a_cutout_mass_lays_inward_copies_of_its_surface() {
         .iter()
         .flat_map(|g| g.positions.chunks(3).map(|p| p[0]))
         .collect();
-    assert!(xs.iter().any(|&x| x < 0.0), "the -x copy lies outside the cube");
-    assert!(xs.iter().any(|&x| x > 1.0), "the +x copy lies outside the cube");
+    assert!(
+        xs.iter().any(|&x| x < 0.0),
+        "the -x copy lies outside the cube"
+    );
+    assert!(
+        xs.iter().any(|&x| x > 1.0),
+        "the +x copy lies outside the cube"
+    );
 
     // Without a depth it is a plain standalone cutout: six faces.
     let meshes = mesh_lone_leaf(0);
@@ -307,9 +353,15 @@ fn a_voxel_wears_its_tufts_only_where_it_meets_the_air() {
     assert_eq!(tufts.len(), 1);
     assert_eq!(tufts[0].voxel, 1);
     assert_eq!(tufts[0].indices.len(), 6);
-    assert_eq!(tuft_vertices(&meshes, 0.0, 1.0), tufts[0].positions.len() / 3);
+    assert_eq!(
+        tuft_vertices(&meshes, 0.0, 1.0),
+        tufts[0].positions.len() / 3
+    );
     // Its cube is meshed as before: six faces and their inward copies.
-    assert_eq!(meshes.iter().map(|g| g.indices.len()).sum::<usize>(), 72 + 6);
+    assert_eq!(
+        meshes.iter().map(|g| g.indices.len()).sum::<usize>(),
+        72 + 6
+    );
 
     // The centre of a 3x3x3 block of leaves touches no air: it lays nothing
     // beyond its cell, though its outer neighbours each lay their own.
@@ -359,7 +411,11 @@ fn tufts_cost_a_crown_its_surface_not_its_volume() {
     let (with, without) = (crown_triangles(&registry), crown_triangles(&plain));
     // 257 voxels, of which the 134 that touch the air wear one quad; the 123
     // buried ones cost nothing.
-    assert_eq!(with - without, 134 * 2, "{with} with tufts, {without} without");
+    assert_eq!(
+        with - without,
+        134 * 2,
+        "{with} with tufts, {without} without"
+    );
 }
 
 #[test]
@@ -557,6 +613,85 @@ fn six_faces() -> Vec<BlockFace> {
     .collect()
 }
 
+/// `six_faces` with the corners `BlockFaces::six_faces` gives a server
+/// block: each face a whole unit square on its side of the cell. A block
+/// drawn face by face (turned, or off the greedy path) needs them, since a
+/// neighbour is hidden by the faces it actually draws.
+fn cube_faces() -> Vec<BlockFace> {
+    let corners: [([i32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [1, 0, 0],
+            [
+                [1.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+        ),
+        (
+            [-1, 0, 0],
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [0.0, 0.0, 1.0],
+            ],
+        ),
+        (
+            [0, 1, 0],
+            [
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ],
+        ),
+        (
+            [0, -1, 0],
+            [
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+        ),
+        (
+            [0, 0, 1],
+            [
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+            ],
+        ),
+        (
+            [0, 0, -1],
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+        ),
+    ];
+    six_faces()
+        .into_iter()
+        .map(|face| {
+            let (_, pos) = corners
+                .iter()
+                .find(|(dir, _)| *dir == face.dir)
+                .expect("a corner set for every side");
+            BlockFace {
+                corners: pos.map(|pos| CornerData {
+                    pos,
+                    uv: [0.0, 0.0],
+                }),
+                ..face
+            }
+        })
+        .collect()
+}
+
 fn stairs_aabbs() -> Vec<AABB> {
     vec![
         AABB {
@@ -714,6 +849,139 @@ fn waterlogged_voxel_meshes_the_fluid_it_holds() {
                 || (pos[2] - (1.0 - WATERLOG_FLUID_INSET)).abs() < 1e-3
         }),
         "waterlogged fluid sides should be inset by {WATERLOG_FLUID_INSET}, got {water_positions:?}",
+    );
+}
+
+/// Water at the origin beside a waterlogged voxel at `+x`; air elsewhere.
+struct PondEdgeSpace {
+    water: u32,
+    held: u32,
+}
+
+impl VoxelAccess for PondEdgeSpace {
+    fn get_voxel(&self, vx: i32, vy: i32, vz: i32) -> u32 {
+        match (vx, vy, vz) {
+            (0, 0, 0) => self.water,
+            (1, 0, 0) => self.held,
+            _ => 0,
+        }
+    }
+
+    fn get_raw_voxel(&self, vx: i32, vy: i32, vz: i32) -> u32 {
+        self.get_voxel(vx, vy, vz)
+    }
+
+    fn get_voxel_rotation(&self, _vx: i32, _vy: i32, _vz: i32) -> BlockRotation {
+        BlockRotation::PY(0.0)
+    }
+
+    fn get_voxel_stage(&self, _vx: i32, _vy: i32, _vz: i32) -> u32 {
+        0
+    }
+
+    fn get_voxel_waterlogged(&self, vx: i32, vy: i32, vz: i32) -> bool {
+        (vx, vy, vz) == (1, 0, 0)
+    }
+
+    fn get_voxel_fluid_level(&self, _vx: i32, _vy: i32, _vz: i32) -> u32 {
+        0
+    }
+
+    fn get_sunlight(&self, _vx: i32, _vy: i32, _vz: i32) -> u32 {
+        15
+    }
+
+    fn get_torch_light(&self, _vx: i32, _vy: i32, _vz: i32, _color: LightColor) -> u32 {
+        0
+    }
+
+    fn get_all_lights(&self, _vx: i32, _vy: i32, _vz: i32) -> (u32, u32, u32, u32) {
+        (15, 0, 0, 0)
+    }
+
+    fn get_max_height(&self, _vx: i32, _vz: i32) -> u32 {
+        1
+    }
+
+    fn contains(&self, vx: i32, vy: i32, vz: i32) -> bool {
+        (0..=1).contains(&vx) && vy == 0 && vz == 0
+    }
+}
+
+/// A waterlogged voxel whose block lies on the bed (leaf litter) has no face
+/// on the water's surface, so its surface must meet the neighbouring water's
+/// on their shared edge. Insetting it lowered the surface by
+/// `WATERLOG_FLUID_INSET` with no wall between the two, and every such voxel
+/// in a pond drew its outline as a slit on the water.
+#[test]
+fn a_waterlogged_bed_block_keeps_the_surface_level_with_its_neighbours() {
+    const WATER_ID: u32 = 2;
+    const LITTER_ID: u32 = 1;
+
+    let water = Block {
+        is_fluid: true,
+        is_waterlogging_fluid: true,
+        is_see_through: true,
+        is_transparent: [true; 6],
+        faces: six_faces(),
+        ..plain_block(WATER_ID, "Water")
+    };
+    let litter = Block {
+        is_waterloggable: true,
+        is_see_through: true,
+        is_transparent: [true; 6],
+        faces: six_faces(),
+        aabbs: vec![AABB {
+            min_x: 0.0,
+            min_y: 0.0,
+            min_z: 0.0,
+            max_x: 1.0,
+            max_y: 0.0625,
+            max_z: 1.0,
+        }],
+        ..plain_block(LITTER_ID, "Litter")
+    };
+    let air = Block {
+        is_empty: true,
+        aabbs: vec![],
+        ..plain_block(0, "Air")
+    };
+    let mut registry = Registry::new(vec![(0, air), (LITTER_ID, litter), (WATER_ID, water)]);
+    registry.build_cache();
+
+    let space = PondEdgeSpace {
+        water: WATER_ID,
+        held: LITTER_ID,
+    };
+    let geometries = mesh_space_greedy(&[0, 0, 0], &[2, 1, 1], &space, &registry);
+    let shared_edge_heights: Vec<f32> = geometries
+        .iter()
+        .filter(|geometry| geometry.voxel == WATER_ID)
+        .flat_map(|geometry| geometry.positions.chunks_exact(3))
+        .filter(|pos| (pos[0] - 1.0).abs() < 1e-3 && pos[1] > 0.5)
+        .map(|pos| pos[1])
+        .collect();
+    assert!(
+        !shared_edge_heights.is_empty(),
+        "both voxels draw a surface along their shared edge",
+    );
+    let lowest = shared_edge_heights.iter().copied().fold(f32::MAX, f32::min);
+    let highest = shared_edge_heights.iter().copied().fold(f32::MIN, f32::max);
+    assert!(
+        highest - lowest < 1e-3,
+        "the surface over the litter must meet its neighbour's, got {shared_edge_heights:?}",
+    );
+
+    // The litter does lie on the floor plane, where the two can z-fight, so
+    // the fluid's floor there keeps its inset.
+    let litter_floor_inset = geometries
+        .iter()
+        .filter(|geometry| geometry.voxel == WATER_ID)
+        .flat_map(|geometry| geometry.positions.chunks_exact(3))
+        .any(|pos| pos[0] > 1.0 && (pos[1] - WATERLOG_FLUID_INSET).abs() < 1e-3);
+    assert!(
+        litter_floor_inset,
+        "the fluid floor under the litter stays inset",
     );
 }
 
@@ -1409,6 +1677,52 @@ fn a_vertical_run_is_grouped_by_stack_group_not_block_id() {
         "a different group ends the run",
     );
     assert_eq!(run_length(upper_same_group, 0), 1, "air ends the run",);
+}
+
+/// A plant set into a bed lower than its cell runs from below the cell
+/// floor to short of the ceiling. Stepped by its height in the cell, both
+/// ends of a face land in the same cell and the plant slides whole instead
+/// of bending from its root.
+#[test]
+fn a_sunk_plant_is_measured_from_its_root() {
+    const SINK: f32 = 0.125;
+    let mut sunk = Block {
+        stack_group: 7,
+        ..full_block_diagonal_block()
+    };
+    for face in &mut sunk.faces {
+        for corner in &mut face.corners {
+            corner.pos[1] -= SINK;
+        }
+    }
+    for aabb in &mut sunk.aabbs {
+        aabb.min_y -= SINK;
+        aabb.max_y -= SINK;
+    }
+    let air = Block {
+        is_empty: true,
+        aabbs: vec![],
+        ..plain_block(0, "Air")
+    };
+    let mut registry = Registry::new(vec![(0, air), (1, sunk.clone())]);
+    registry.build_cache();
+    let space = ColumnSpace {
+        tint: 0,
+        bottom_id: 1,
+        top_id: 0,
+        is_bottom_waterlogged: false,
+    };
+
+    let lights = mesh_single_face(&sunk, &sunk.faces[0], &registry, &space);
+    let indices = lights
+        .iter()
+        .map(|light| (light >> STACK_INDEX_SHIFT) & STACK_FIELD_BITS)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        indices,
+        vec![1, 0, 1, 0],
+        "the tip of a sunk face is a step above its root",
+    );
 }
 
 /// A vertical run of one fluid centred on the origin, with an optional
@@ -2845,7 +3159,10 @@ fn still_water_sealed_under_a_roof_fills_its_voxel() {
     };
     let mut registry = Registry::new(vec![
         (0, registry.get_block_by_id(0).unwrap().clone()),
-        (STONE_ID, registry.get_block_by_id(STONE_ID).unwrap().clone()),
+        (
+            STONE_ID,
+            registry.get_block_by_id(STONE_ID).unwrap().clone(),
+        ),
         (WATER_ID, water.clone()),
         (SLAB_ID, slab),
     ]);
@@ -2869,7 +3186,10 @@ fn still_water_sealed_under_a_roof_fills_its_voxel() {
 
     let sealed = SparseSpace::new(&[((0, 0, 0), (WATER_ID, 0)), ((0, 1, 0), (STONE_ID, 0))]);
     let positions = water_positions(&sealed);
-    assert!(!positions.is_empty(), "the sealed voxel still draws its walls");
+    assert!(
+        !positions.is_empty(),
+        "the sealed voxel still draws its walls"
+    );
     assert!(
         !has_surface(&positions),
         "still water under a roof draws no surface: {positions:?}"
@@ -3168,7 +3488,10 @@ fn a_tinted_voxel_packs_its_table_entry_and_never_merges_across_colours() {
 
     let (count, pigments) = quads(&TintedSpace([6, 13]));
     assert_eq!(count, 10, "two colours must never share a quad");
-    assert_eq!(pigments, std::collections::HashSet::from([Some(6), Some(13)]));
+    assert_eq!(
+        pigments,
+        std::collections::HashSet::from([Some(6), Some(13)])
+    );
 
     let (count, pigments) = quads(&TintedSpace([9, 9]));
     assert_eq!(count, 6, "one colour merges like any other face");
@@ -3955,7 +4278,10 @@ fn a_lone_cube_in_a_lit_corner_bakes_its_pinned_corners() {
         is_opaque: true,
         ..plain_block(LitCornerSpace::CUBE, "Cube")
     };
-    let mut registry = Registry::new(vec![(LitCornerSpace::STONE, stone), (LitCornerSpace::CUBE, cube)]);
+    let mut registry = Registry::new(vec![
+        (LitCornerSpace::STONE, stone),
+        (LitCornerSpace::CUBE, cube),
+    ]);
     registry.build_cache();
     let neighbors = NeighborCache::populate(0, 0, 0, &LitCornerSpace);
     let cube = registry.get_block_by_id(LitCornerSpace::CUBE).unwrap();

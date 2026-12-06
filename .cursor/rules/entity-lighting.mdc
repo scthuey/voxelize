@@ -1,6 +1,10 @@
 ---
 description: How entities, instanced pools and particles take voxel light, and the flat-bone chaining instanced skeletons need
 globs: packages/core/src/core/world/entity-light*.ts,packages/core/src/libs/**,packages/particles/**
+paths:
+  - "packages/core/src/core/world/entity-light*.ts"
+  - "packages/core/src/libs/**"
+  - "packages/particles/**"
 alwaysApply: false
 ---
 
@@ -12,6 +16,16 @@ every lit thing that is not chunk geometry samples the voxel light field at its 
 - **instanced pools**: sample per instance with the entity light path (`packages/core/src/core/world/entity-light.ts`: the sample shape and `composeEntityLight`) and write the colour into the pool's per-instance light attribute. never add instanced entities to `LightShined`: it walks mesh materials, not instances.
 - **particles**: `packages/particles/src/block-light.ts` computes the same composition on the CPU (sun, torch channels, water extinction) because particles are unlit. its constants mirror `WATER_OPTICS` and the chunk shader; change one, change the other, and keep a parity test on both.
 - shadows and fog: instanced materials take the shared entity shadow and fog uniform blocks rather than one copy per variant, so a frame's lighting is copied once.
+
+## every lit material takes every dynamic light
+
+a light that only some paths know about lights the ground and leaves the creature on it dark (a flashlight beam once did exactly that to every mob with its own material). the analytic local lights (held torches, flares) ride the CPU entity light above; the light cones (flashlights, headlights) are per pixel and need the shader:
+
+- `LightShined` composes `applyEntityLight` (`shading/entity-light.ts`) over a mesh's colour and output nodes, so a mesh it lights is covered by construction.
+- a node material that lights itself (`lightEffectSetup`, its own voxel or instance light, an instanced pool's material) shades through `lightConeShading(cones)` (`shading/light-cones.ts`): `entityLit(light, position)` or `surface(position, normal)` for what the beams light, `applyScatter(color, position)` for the glow a beam scatters toward the eye, and calls `markLightConesCovered(material)`. Every material is a TSL node material; there is no GLSL to inject into.
+- what should not catch a beam (sky, clouds, full-screen passes, overlays, CPU-lit FX) says so: `exemptFromLightCones(materialOrObject, reason)`.
+- `world.auditLightCones()` lists every drawn mesh that is neither; it must come back empty; a consumer runs it in world as its gate.
+- a new kind of dynamic light joins the same paths: the CPU entity light (`composeEntityLight`) and the shared injector, never one material at a time.
 
 ## instanced skeletons use flat bones
 

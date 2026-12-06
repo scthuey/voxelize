@@ -406,6 +406,53 @@ describe("Engine", () => {
         6,
       );
     });
+
+    it("steps onto the box it hits, not the tallest sharing the voxel", () => {
+      // A low tread and a tall post occupy one voxel; a slim body meets only
+      // the tread, the post standing beside it clear of the body's depth —
+      // a stile beside a fence post. Rising to the tallest box in the voxel
+      // (the post) would refuse a step the body could take.
+      const treadTop = BODY_MIN_Y + HALF_STEP_HEIGHT;
+      const engine = createWorldEngine((vx, vy, vz) => {
+        const boxes: AABB[] = [];
+        if (vy === FLOOR_Y && inWorld(vx, vz))
+          boxes.push(fullBlock(vx, vy, vz));
+        if (vx === WALL_X && vy === BODY_MIN_Y && vz === 0) {
+          boxes.push(
+            new AABB(WALL_X, BODY_MIN_Y, 0, WALL_X + 1, treadTop, 0.5),
+          );
+          boxes.push(
+            new AABB(WALL_X, BODY_MIN_Y, 0.5, WALL_X + 1, BODY_MIN_Y + 3, 1),
+          );
+        }
+        return boxes;
+      });
+
+      const slim = 0.4;
+      const body = engine.addBody({
+        aabb: new AABB(
+          STEP_START_X - slim / 2,
+          BODY_MIN_Y,
+          0.25 - slim / 2,
+          STEP_START_X + slim / 2,
+          BODY_MIN_Y + BODY_HEIGHT,
+          0.25 + slim / 2,
+        ),
+        stepHeight: STEP_HEIGHT,
+      });
+      let highestStep = -Infinity;
+      body.onStep = (newAABB) => {
+        highestStep = Math.max(highestStep, newAABB.minY);
+        body.aabb = newAABB.clone();
+      };
+
+      for (let frame = 0; frame < STEP_FRAMES; frame++) {
+        applyMovement(body, HEADING_PLUS_X);
+        engine.update(DELTA_TIME);
+      }
+
+      expect(highestStep).toBeCloseTo(treadTop, 6);
+    });
   });
 
   describe("barriers", () => {
@@ -483,6 +530,185 @@ describe("Engine", () => {
     });
   });
 
+  describe("colliders", () => {
+    const floorOnly: VoxelSource = (vx, vy, vz) =>
+      vy === FLOOR_Y && inWorld(vx, vz) ? [fullBlock(vx, vy, vz)] : [];
+
+    /** A wall across the way of a body heading +x, its near face at `x`. */
+    const wallAt = (x: number) =>
+      new AABB(x, BODY_MIN_Y, -5, x + 1, BODY_MIN_Y + 3, 5);
+
+    const boundsOf = (aabb: AABB) => [
+      aabb.minX,
+      aabb.minY,
+      aabb.minZ,
+      aabb.maxX,
+      aabb.maxY,
+      aabb.maxZ,
+    ];
+
+    function walk(
+      engine: Engine,
+      body: RigidBody,
+      heading = HEADING_PLUS_X,
+      frames = STEP_FRAMES,
+    ) {
+      for (let frame = 0; frame < frames; frame++) {
+        applyMovement(body, heading);
+        engine.update(DELTA_TIME);
+      }
+    }
+
+    it("stops a body at a collider's face", () => {
+      const engine = createWorldEngine(floorOnly);
+      engine.addCollider([wallAt(WALL_X)]);
+      const body = createBody(engine, 0, STEP_START_X);
+
+      walk(engine, body);
+
+      expect(body.aabb.maxX).toBeLessThanOrEqual(WALL_X + POSITION_EPSILON);
+      expect(body.aabb.maxX).toBeGreaterThan(WALL_X - 1e-3);
+      expect(body.atRestX).toBe(1);
+    });
+
+    it("holds a body up on a collider's top", () => {
+      const engine = createWorldEngine(floorOnly);
+      engine.addCollider([new AABB(-1, BODY_MIN_Y, -1, 1, BODY_MIN_Y + 1, 1)]);
+      const body = createBody(engine, 0, 0);
+      body.aabb.translate([0, 2, 0]);
+
+      for (let frame = 0; frame < STEP_FRAMES; frame++) {
+        engine.update(DELTA_TIME);
+      }
+
+      expect(body.aabb.minY).toBeCloseTo(BODY_MIN_Y + 1, 6);
+      expect(body.atRestY).toBe(-1);
+    });
+
+    it("lets a body a collider appears around walk out of it", () => {
+      const engine = createWorldEngine(floorOnly);
+      const body = createBody(engine, 0, 0);
+      engine.addCollider([new AABB(-1, BODY_MIN_Y, -1, 1, BODY_MIN_Y + 2, 1)]);
+
+      walk(engine, body);
+
+      expect(body.aabb.minX).toBeGreaterThan(1);
+    });
+
+    it.each([
+      { rise: HALF_STEP_HEIGHT, climbs: true },
+      { rise: FULL_STEP_HEIGHT, climbs: false },
+    ])(
+      "steps up a collider's ledge of $rise only within stepHeight",
+      ({ rise, climbs }) => {
+        const engine = createWorldEngine(floorOnly);
+        const top = BODY_MIN_Y + rise;
+        engine.addCollider([
+          new AABB(WALL_X, BODY_MIN_Y, -5, WORLD_MAX, top, 5),
+        ]);
+        const body = createBody(engine, STEP_HEIGHT, STEP_START_X);
+
+        walk(engine, body);
+
+        if (climbs) {
+          expect(body.aabb.minX).toBeGreaterThan(WALL_X);
+          expect(body.aabb.minY).toBeCloseTo(top, 6);
+        } else {
+          expect(body.aabb.maxX).toBeLessThanOrEqual(WALL_X + POSITION_EPSILON);
+          expect(body.aabb.minY).toBeCloseTo(BODY_MIN_Y, 6);
+        }
+      },
+    );
+
+    it("shows a collider to look-ahead probes, with its top", () => {
+      const engine = createWorldEngine(floorOnly);
+      const top = BODY_MIN_Y + 1.25;
+      engine.addCollider([
+        new AABB(WALL_X, BODY_MIN_Y, -5, WALL_X + 1, top, 5),
+      ]);
+      const box = new AABB(
+        STEP_START_X - BODY_WIDTH / 2,
+        BODY_MIN_Y + 1e-4,
+        -BODY_DEPTH / 2,
+        STEP_START_X + BODY_WIDTH / 2,
+        BODY_MIN_Y + BODY_HEIGHT,
+        BODY_DEPTH / 2,
+      );
+
+      const hit = engine.sweepObstruction(box, [2, 0, 0]);
+      expect(hit?.voxel.slice(0, 2)).toEqual([WALL_X, BODY_MIN_Y]);
+      expect(hit?.top).toBeCloseTo(top, 9);
+
+      const lifted = box.clone().translate([0, top - BODY_MIN_Y, 0]);
+      expect(engine.isSweepClear(lifted, [3, 0, 0])).toBe(true);
+    });
+
+    it("is solid on both sides of an index cell it straddles, below zero too", () => {
+      const engine = createWorldEngine(floorOnly);
+      // x -10..-6 reaches across the cell edge at -8.
+      engine.addCollider([
+        new AABB(-10, BODY_MIN_Y, -5, -6, BODY_MIN_Y + 3, 5),
+      ]);
+      const fromEast = createBody(engine, 0, -3);
+      const fromWest = createBody(engine, 0, -13);
+
+      walk(engine, fromEast, -HEADING_PLUS_X);
+      walk(engine, fromWest);
+
+      expect(fromEast.aabb.minX).toBeGreaterThanOrEqual(-6 - POSITION_EPSILON);
+      expect(fromEast.aabb.minX).toBeLessThan(-6 + 1e-3);
+      expect(fromWest.aabb.maxX).toBeLessThanOrEqual(-10 + POSITION_EPSILON);
+      expect(fromWest.aabb.maxX).toBeGreaterThan(-10 - 1e-3);
+    });
+
+    it("frees the way when a collider is removed, and blocks it where it is put back", () => {
+      const engine = createWorldEngine(floorOnly);
+      const wall = engine.addCollider([wallAt(WALL_X)]);
+      engine.removeCollider(wall);
+      const body = createBody(engine, 0, STEP_START_X);
+
+      walk(engine, body, HEADING_PLUS_X, 60);
+      expect(body.aabb.minX).toBeGreaterThan(WALL_X + 1);
+
+      const farWallX = 12;
+      engine.updateCollider(wall, [wallAt(farWallX)]);
+      walk(engine, body);
+      expect(body.aabb.maxX).toBeLessThanOrEqual(farWallX + POSITION_EPSILON);
+      expect(body.aabb.maxX).toBeGreaterThan(farWallX - 1e-3);
+    });
+
+    it("refuses a box that cannot be solid, and keeps the collider as it was", () => {
+      const engine = createWorldEngine(floorOnly);
+      const wall = engine.addCollider([wallAt(WALL_X)]);
+
+      expect(() =>
+        engine.addCollider([new AABB(0, 0, 0, Infinity, 1, 1)]),
+      ).toThrow(/finite bounds/);
+      expect(() =>
+        engine.updateCollider(wall, [new AABB(0, 1, 0, 1, 1, 1)]),
+      ).toThrow(/min < max/);
+      expect(wall.aabbs.map(boundsOf)).toEqual([boundsOf(wallAt(WALL_X))]);
+
+      const body = createBody(engine, 0, STEP_START_X);
+      walk(engine, body);
+      expect(body.aabb.maxX).toBeLessThanOrEqual(WALL_X + POSITION_EPSILON);
+    });
+
+    it("never adds a collider's box to an array the voxel callback hands out", () => {
+      const noBoxes: AABB[] = [];
+      const engine = createWorldEngine((vx, vy, vz) =>
+        vy === FLOOR_Y && inWorld(vx, vz) ? [fullBlock(vx, vy, vz)] : noBoxes,
+      );
+      engine.addCollider([wallAt(WALL_X)]);
+      const body = createBody(engine, 0, STEP_START_X);
+
+      walk(engine, body);
+
+      expect(body.atRestX).toBe(1);
+      expect(noBoxes).toHaveLength(0);
+    });
+  });
+
   it("holds a zero-gravity body in place underwater", () => {
     const startY = SUBMERGED_MIN_Y + BODY_HEIGHT / 2;
 
@@ -524,5 +750,64 @@ describe("Engine", () => {
     );
     expect(engine.fluidSurfaceOver(box(WATER_SURFACE_Y - 6), 2)).toBe(Infinity);
     expect(engine.fluidSurfaceOver(box(WATER_SURFACE_Y + 0.2), 2)).toBeNull();
+  });
+
+  it("is done with a voxel's boxes before it asks about the next voxel", () => {
+    // A world may answer every voxel with one list and the same boxes,
+    // rewritten for each call (the client's does, so a sweep allocates
+    // nothing). A step up onto a plateau under a ceiling plate exercises
+    // the sweeps, the cliff and step probes and the raycasts: the body must
+    // end where it does when every answer is a list of its own.
+    const plateau = (vx: number, vy: number, vz: number): number[][] => {
+      const boxes: number[][] = [];
+      if (!inWorld(vx, vz)) return boxes;
+      if (vy === FLOOR_Y) boxes.push([vx, vy, vz, vx + 1, vy + 1, vz + 1]);
+      if (vx >= WALL_X && vy === FLOOR_Y + 1) {
+        boxes.push([vx, vy, vz, vx + 1, vy + 0.5, vz + 1]);
+      }
+      if (vy === 4) boxes.push([vx, 4.2, vz, vx + 1, 4.4, vz + 1]);
+      return boxes;
+    };
+    const fresh: VoxelSource = (vx, vy, vz) =>
+      plateau(vx, vy, vz).map(
+        ([a, b, c, d, e, f]) => new AABB(a, b, c, d, e, f),
+      );
+    const pool: AABB[] = [];
+    const list: AABB[] = [];
+    const reused: VoxelSource = (vx, vy, vz) => {
+      const boxes = plateau(vx, vy, vz);
+      list.length = boxes.length;
+      boxes.forEach(([a, b, c, d, e, f], i) => {
+        const box = (pool[i] ??= new AABB(0, 0, 0, 0, 0, 0));
+        box.minX = a;
+        box.minY = b;
+        box.minZ = c;
+        box.maxX = d;
+        box.maxY = e;
+        box.maxZ = f;
+        list[i] = box;
+      });
+      return list;
+    };
+    const run = (getVoxel: VoxelSource) => {
+      const engine = createWorldEngine(getVoxel);
+      const body = createBody(engine, STEP_HEIGHT);
+      body.onStep = (newAABB) => {
+        body.aabb = newAABB.clone();
+      };
+      const path: number[][] = [];
+      for (let frame = 0; frame < SIMULATION_FRAMES; frame++) {
+        applyMovement(body, Math.PI / 2);
+        engine.update(DELTA_TIME);
+        if (frame % 20 === 0) path.push(body.getPosition());
+      }
+      path.push(body.getPosition());
+      return path;
+    };
+    const expected = run(fresh);
+    // It climbed the plateau: the path means something.
+    expect(expected[expected.length - 1][0]).toBeGreaterThan(WALL_X + 1);
+    expect(expected[expected.length - 1][1]).toBeGreaterThan(BODY_MIN_Y + 0.4);
+    expect(run(reused)).toEqual(expected);
   });
 });

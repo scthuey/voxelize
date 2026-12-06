@@ -12,6 +12,7 @@ import {
   UpdateProtocol,
 } from "@voxelize/protocol";
 import { raycast } from "@voxelize/raycast";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import {
   Box3,
   BatchedMesh,
@@ -29,23 +30,21 @@ import {
   Material,
   Matrix4,
   Mesh,
-  MeshBasicMaterial,
-  MeshStandardMaterial,
+  MeshBasicNodeMaterial,
+  MeshStandardNodeMaterial,
   Object3D,
   type PerspectiveCamera,
-  SRGBColorSpace,
   Scene,
-  ShaderMaterial,
   Sphere,
   Texture,
   MathUtils as ThreeMathUtils,
-  Uniform,
   Vector2,
+  Vector4,
+  WebGLCoordinateSystem,
   Vector3,
-  WebGLRenderer,
-  type WebGLRenderTarget,
-} from "three";
-import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+  type Renderer,
+  type RenderTarget,
+} from "three/webgpu";
 
 import {
   TRANSPARENT_SORT,
@@ -57,7 +56,13 @@ import {
   prepareTransparentMesh,
   sortTransparentMesh,
 } from "../../core/transparent-sorter";
-import { BoundedLruMap, WorkerPool } from "../../libs";
+import { WorkerPool } from "../../libs";
+import {
+  frameNow,
+  framePaceMs,
+  frameRoomMs,
+  frameStep,
+} from "../../libs/frame-clock";
 import { createBudgetedDrain } from "../../libs/instancing/frame-budget";
 import {
   getMeshTransferStatus,
@@ -65,6 +70,7 @@ import {
   runMeshTransferBenchmark,
 } from "../../libs/mesh-transfer-benchmark";
 import { setWorkerInterval } from "../../libs/setWorkerInterval";
+import { VoxelHistory } from "../../libs/voxel-history";
 import {
   MeshTransferBenchmarkResult,
   WorkerTransfer,
@@ -73,6 +79,7 @@ import {
 import { Coords2, Coords3 } from "../../types";
 import {
   BlockUtils,
+  callbackRenderer,
   ChunkUtils,
   LightColor,
   LightUtils,
@@ -81,17 +88,25 @@ import {
   formatSuggestion,
 } from "../../utils";
 
-function computeFlatNormals(geometry: BufferGeometry) {
-  const pos = (geometry.getAttribute("position") as BufferAttribute).array;
+/** Flat normals from `positions`, three-wide (a quantized geometry's
+ * position attribute is four-wide: vertex-layout.ts). */
+function computeFlatNormals(
+  geometry: BufferGeometry,
+  positions: ArrayLike<number>,
+) {
   const idx = geometry.getIndex();
   if (!idx || idx.count < 3) return;
   geometry.setAttribute(
     "normal",
-    new BufferAttribute(computeNormalsFromBuffers(pos, idx.array), 3),
+    new BufferAttribute(computeNormalsFromBuffers(positions, idx.array), 3),
   );
 }
 
-import { biomeTintAttribute, biomeTintAttributeAt } from "./biome-tint";
+import {
+  biomeTintAttribute,
+  biomeTintAttributeAt,
+  waterLookInChunk,
+} from "./biome-tint";
 import {
   Block,
   BlockDynamicPattern,
@@ -106,7 +121,7 @@ import { BlockAnimations } from "./block-animations";
 import { BlockEntityLedger } from "./block-entity-ledger";
 import { BorderSwapHold } from "./border-swap-hold";
 import { branchAABBsAt, branchHoldsWater } from "./branch";
-import { Chunk } from "./chunk";
+import { Chunk, releaseChunkMesh } from "./chunk";
 import {
   mergeSectionGeometries,
   ownMergeStorage,
@@ -114,19 +129,18 @@ import {
 } from "./chunk-geometry-merge";
 import { ChunkIdReplacementReport } from "./chunk-id-replacements";
 import {
-  CustomChunkShaderMaterial,
+  ChunkMaterial,
   SEE_THROUGH_ALPHA_TEST,
   SHARED_CUTOUT_CUBE_MATERIAL_KEY,
   SHARED_CUTOUT_PLANT_MATERIAL_KEY,
   SHARED_OPAQUE_MATERIAL_KEY,
   SHARED_TUFTS_MATERIAL_KEY,
-  applyQuantizedPositionDefine,
   forkChunkMaterial,
   forkVoxelBoxMaterial,
   isOwnTextureFace,
   loadChunkMaterials,
   makeChunkMaterialKey,
-  makeChunkShaderMaterial,
+  makeChunkMaterial,
   makeOwnFaceTexture,
   setFluidMaterialSides,
   setOwnFaceTexture,
@@ -140,12 +154,18 @@ import {
   ChunkRequestCandidate,
   compareChunkRequestPriority,
 } from "./chunk-requests";
+import { makeChunkStandInGeometry } from "./chunk-stand-in";
 import { Clouds } from "./clouds";
 import { expandCoupledUpdates as expandCoupledBatch } from "./coupled-blocks";
 import { CSMRenderer, ENTITY_SHADOW_DISTANCE } from "./csm-renderer";
 import { worldDefinitionSignature } from "./definition-signature";
 import { displayCopyMaterialOptions } from "./display-copy-material";
 import { computePoolCasterBounds } from "./dynamic-caster-bounds";
+import {
+  shadowDepthPerBlock,
+  sharedEntityShadowUniforms,
+  updateEntityShadowUniforms,
+} from "./entity-shadow-uniforms";
 import { FarTerrain, FAR_TERRAIN_METHOD, readFarFaceLook } from "./far-terrain";
 import {
   FarFaceLook,
@@ -154,12 +174,19 @@ import {
 } from "./far-terrain-tiles";
 import { computeFogRange, type WorldFogRange } from "./fog-range";
 import { forwardDraws } from "./forward-draws";
+import {
+  GpuTerrainArenas,
+  GpuTerrainBucket,
+  GpuTerrainCulls,
+  startVertexCapacity,
+} from "./gpu-terrain-bucket";
 import { HeldServerUpdates } from "./held-server-updates";
 import { ItemDef, ItemRegistry } from "./items";
-import { LightCones } from "./light-cones";
+import { auditLightCones, LightCones } from "./light-cones";
 import {
   LightBatch,
   LightJob,
+  LightJobGroup,
   LightNode,
   LightOperations,
   LightWorkerResult,
@@ -169,14 +196,17 @@ import {
   countLightSeeds,
   floodLight,
   foldLightJobsBack,
+  groupLightJobs,
   mergeLightOperations,
   mergeSingleColorResult,
+  packLightSeeds,
   removeLight,
+  unpackLightSeeds,
   removeLightsBatch,
 } from "./lighting";
-import type { BoundingBox } from "./lighting";
 import { Loader } from "./loader";
 import { LocalLights } from "./local-lights";
+import { installMaterialRenderHooks } from "./material-render-hooks";
 import { MemoryPressureMonitor, MemoryPressureStatus } from "./memory-pressure";
 import {
   defaultOrderIndependentTransparencyOptions,
@@ -205,10 +235,19 @@ import {
   textureTexelClasses,
 } from "./see-through-texels";
 import { ShaderClock, windAt } from "./shader-clock";
+import { WATER_DEPTH_BIAS_BLOCKS } from "./shaders";
 import {
-  SHADER_LIGHTING_CHUNK_SHADERS,
-  WATER_DEPTH_BIAS_BLOCKS,
-} from "./shaders";
+  type ChunkMaterialOptions,
+  type ChunkShadingInputs,
+  isChunkMaterial,
+} from "./shading/chunk-material";
+import {
+  type ArrayUniform,
+  arrayUniform,
+  type ChunkUniforms,
+} from "./shading/chunk-uniforms";
+import { type SkyFogInputs, worldFogNode } from "./shading/sky-fog";
+import { placeholderTexture } from "./shading/uniforms";
 import { singlePassWhenOneFacing } from "./single-pass-sides";
 import { getSunDiscDirection, getVisibleDiscDirection, Sky } from "./sky";
 import { applySurfaceCoatFace } from "./surface-weather";
@@ -224,6 +263,15 @@ import {
 } from "./texture-census";
 import { AtlasTexture } from "./textures";
 import { UV } from "./uv";
+import {
+  BYTE_VECTOR_STRIDE,
+  POSITION_STRIDE,
+  packQuantizedPositions,
+  padByteVectors,
+  SWAY_PROFILE_MASK,
+  swayRootY,
+  swaysAsOne,
+} from "./vertex-layout";
 import {
   POSITION_BLOCK_BIAS,
   isMainThreadSortedBlock,
@@ -248,12 +296,12 @@ import {
   VoxelBoxTexelFrame,
   VoxelBoxWork,
 } from "./voxel-box";
-import type { VoxelDelta } from "./voxel-delta";
 import { stateBitsOf, withStateBits } from "./voxel-state";
-import { WaterDepthPass } from "./water-depth";
+import { lightsHoldPaneFaces, WaterDepthPass } from "./water-depth";
 import {
   WATER_OPTICS,
   WaterOptics,
+  type WaterLook,
   findWaterBodySurface,
   measureWaterColumn,
   type WaterColumnSample,
@@ -275,6 +323,7 @@ export * from "./block-animations";
 export * from "./branch";
 export * from "./chunk";
 export * from "./chunk-materials";
+export * from "./chunk-stand-in";
 export * from "./chunk-normals";
 export * from "./chunk-region-arenas";
 export * from "./chunk-renderer";
@@ -288,6 +337,7 @@ export * from "./entity-light";
 export * from "./far-terrain";
 export * from "./far-terrain-tiles";
 export * from "./entity-shadow-uniforms";
+export * from "./vertex-layout";
 export * from "./items";
 export * from "./light-cones";
 export * from "./lighting";
@@ -303,9 +353,8 @@ export * from "./section-visibility";
 export * from "./see-through-texels";
 export * from "./shader-clock";
 export * from "./shaders";
-export * from "./shadow-sampling";
 export * from "./sky";
-export * from "./sky-fog";
+export * from "./shading";
 export * from "./surface-weather";
 export * from "./texture-census";
 export * from "./textures";
@@ -320,10 +369,13 @@ export * from "./world-clock";
 export * from "./world-options";
 
 const warnedUnknownBlockIds = new Set<number>();
+const scratchSize = new Vector2();
 const warnedUnloadedUpdateChunks = new Set<string>();
 
 /** Overdue chunk requests one report names before summing up the rest. */
 const MAX_OVERDUE_CHUNKS_NAMED = 8;
+/** A voxel with nothing to collide with: one list for every such answer. */
+const NO_COLLISION_BOXES: AABB[] = [];
 
 /**
  * The chunk material buckets drawn from region arenas, one multi-draw per
@@ -340,6 +392,32 @@ const ARENA_BUCKETS: readonly string[] = [
   SHARED_TUFTS_MATERIAL_KEY,
 ];
 
+/**
+ * The arena buckets drawn from the GPU (`gpu-terrain-bucket.ts`): the ones
+ * that write depth without blending, so a section's draw order is free.
+ */
+const GPU_TERRAIN_BUCKETS: ReadonlySet<string> = new Set([
+  SHARED_OPAQUE_MATERIAL_KEY,
+  SHARED_CUTOUT_CUBE_MATERIAL_KEY,
+  SHARED_CUTOUT_PLANT_MATERIAL_KEY,
+  SHARED_TUFTS_MATERIAL_KEY,
+]);
+
+/**
+ * Vertices a GPU terrain bucket starts with: about what a large world holds at a
+ * render radius of 8 chunks, with room for remeshes (a bucket grows past it, at
+ * the cost of one full upload). A block's own bucket starts small.
+ */
+/** A bucket made in the load for its draw state (`prepareGpuTerrainStates`); it grows with its block. */
+const GPU_TERRAIN_STAND_IN_CAPACITY = 1 << 14;
+
+const GPU_TERRAIN_CAPACITY: Readonly<Record<string, number>> = {
+  [SHARED_OPAQUE_MATERIAL_KEY]: 5 * 1024 * 1024,
+  [SHARED_CUTOUT_CUBE_MATERIAL_KEY]: 6 * 1024 * 1024,
+  [SHARED_TUFTS_MATERIAL_KEY]: 2 * 1024 * 1024,
+  [SHARED_CUTOUT_PLANT_MATERIAL_KEY]: 512 * 1024,
+};
+
 /** Region arenas' regions, pages and sections, in all and per bucket. */
 export type RegionArenaStats = {
   regions: number;
@@ -350,10 +428,30 @@ export type RegionArenaStats = {
 
 /** Dirty sections picked, nearest first, for one mesh dispatch window. */
 const MESH_CANDIDATES = 64;
+/**
+ * Applies of sections with nothing on screen yet that may run in a row
+ * while a rebuild of one already drawn waits.
+ */
+const FRESH_APPLIES_PER_REBUILD = 3;
+
+type PendingMeshResult = {
+  cx: number;
+  cz: number;
+  level: number;
+  geometries: GeometryProtocol[];
+  connectivity: number;
+  generation: number;
+};
 /** A mesh dispatch window (`maxMeshesPerUpdate` sections), about a frame. */
 const MESH_DISPATCH_WINDOW_MS = 16;
 /** Past this frame time a finished mesh job leaves its refill to the next frame. */
 const MESH_REFILL_FRAME_MS = 25;
+/**
+ * How long a player's own edit holds its remesh for the light it just
+ * changed (see `World.processDirtyChunks`). The light of one edit is back in
+ * a few milliseconds; past two frames the mesh goes without it.
+ */
+const URGENT_MESH_LIGHT_WAIT_MS = 32;
 /** How long a section waits for a neighbouring chunk already on its way. */
 const MESH_NEIGHBOUR_WAIT_MS = 1_000;
 /**
@@ -434,6 +532,21 @@ export type WorldChunkEvents = {
 
 export type { WorldFogRange };
 
+/** The rotation of a voxel that is not turned. Shared: never change it. */
+const UNTURNED = Object.freeze(new BlockRotation()) as BlockRotation;
+
+/**
+ * The rotation a voxel's word holds for the block it is: none where the
+ * block keeps state in those bits, and the shared unturned one where the
+ * bits are zero, which is nearly every voxel of a mass edit.
+ */
+function rotationInWord(block: Block, raw: number): BlockRotation {
+  if (block.rotationBitsAreState || ((raw >>> 16) & 0xff) === 0) {
+    return UNTURNED;
+  }
+  return BlockUtils.extractRotation(raw);
+}
+
 export type BlockUpdateListener = (args: {
   oldValue: number;
   newValue: number;
@@ -454,8 +567,6 @@ export type BlockEntityUpdateListener<T> = (
   args: BlockEntityUpdateData<T>,
 ) => void;
 
-export type { VoxelDelta } from "./voxel-delta";
-
 /**
  * A snapshot of every queue and in-flight set in the voxel update ->
  * relight -> remesh pipeline. See {@link World.getMemoryCounters}.
@@ -468,8 +579,6 @@ export type WorldMemoryCounters = {
   activeLightBatchUndispatchedJobs: number;
   voxelHistoryVoxels: number;
   memoryPressure: MemoryPressureStatus;
-  voxelDeltaChunks: number;
-  voxelDeltaTotal: number;
   meshQueue: number;
   meshWorking: number;
   meshQueuedBytes: number;
@@ -605,24 +714,20 @@ export class World<T = any> extends Scene implements NetIntercept {
    * carving and watch which stage balloons.
    */
   getMemoryCounters(): WorldMemoryCounters {
-    let voxelDeltaTotal = 0;
-    this.voxelDeltas.forEach((deltas) => {
-      voxelDeltaTotal += deltas.length;
-    });
-
     return {
-      blockUpdatesQueue: this.blockUpdatesQueue.length,
+      blockUpdatesQueue: this.queuedBlockUpdates,
       blockUpdatesToEmit: this.blockUpdatesToEmit.length,
       lightJobQueue: this.lightJobQueue.length,
       activeLightBatchPendingJobs: this.activeLightBatch
         ? this.activeLightBatch.totalJobs - this.activeLightBatch.completedJobs
         : 0,
       activeLightBatchUndispatchedJobs:
-        this.activeLightBatch?.pendingDispatch.length ?? 0,
+        this.activeLightBatch?.pendingDispatch.reduce(
+          (count, group) => count + group.jobs.length,
+          0,
+        ) ?? 0,
       voxelHistoryVoxels: this.oldBlocks.size,
       memoryPressure: this.memoryPressureMonitor.getStatus(),
-      voxelDeltaChunks: this.voxelDeltas.size,
-      voxelDeltaTotal,
       meshQueue: this.meshWorkerPool.queue.length,
       meshWorking: this.meshWorkerPool.workingCount,
       meshQueuedBytes: this.meshWorkerPool.queuedBytes,
@@ -664,7 +769,18 @@ export class World<T = any> extends Scene implements NetIntercept {
    * and none do when {@link WorldClientOptions.regionArenas} disables
    * batching.
    */
-  private readonly arenaSets = new Map<string, ChunkRegionArenas>();
+  /** Every GPU bucket's cull, one dispatch a view (`GpuTerrainCulls`). */
+  private readonly gpuTerrainCulls = new GpuTerrainCulls();
+  /** Set once the host compiles the torch-shadow programs (see
+   *  `compileLocalShadowPrograms`). */
+  private localShadowProgramRenderer: Renderer | null = null;
+  /** Set by {@link prepareSharedGpuTerrain}: buckets made after it compile ahead. */
+  private gpuTerrainRenderer: Renderer | null = null;
+
+  private readonly arenaSets = new Map<
+    string,
+    ChunkRegionArenas | GpuTerrainArenas
+  >();
 
   /** Whether tufts draw at all ({@link setTuftsShown}). */
   private tuftsShown = true;
@@ -690,10 +806,42 @@ export class World<T = any> extends Scene implements NetIntercept {
     return stats;
   }
 
+  /**
+   * Triangles of terrain the GPU-driven buckets draw for `camera`, counted
+   * on the CPU. The renderer's own tallies (`info.render.triangles`) miss
+   * them: those draws are indirect, their counts made on the GPU. A stats
+   * call: it tests every section's bounds, so keep it off the frame loop.
+   */
+  countGpuTerrainTriangles(camera: Camera): number {
+    return this.gpuTerrainCulls.countDrawnTriangles(camera);
+  }
+
+  /**
+   * Whether every chunk within `radius` chunks of (`cx`, `cz`) is loaded
+   * and every one of its sections has had a mesh applied (an empty one
+   * counts once its empty mesh landed). What a game waits on before it
+   * shows the world, so the land around the camera does not build itself
+   * in view: chunk data arrives well before the meshes made from it.
+   */
+  isAreaMeshed(cx: number, cz: number, radius: number): boolean {
+    const { subChunks } = this.options;
+    for (let dx = -radius; dx <= radius; dx++) {
+      for (let dz = -radius; dz <= radius; dz++) {
+        const chunk = this.getChunkByCoords(cx + dx, cz + dz);
+        if (!chunk?.isReady) return false;
+        for (let level = 0; level < subChunks; level++) {
+          const key = MeshPipeline.makeKey(cx + dx, cz + dz, level);
+          if (!this.meshPipeline.hasDisplayed(key)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
   /** The materials the region arenas draw with, one per batched bucket. */
-  get regionArenaMaterials(): CustomChunkShaderMaterial[] {
+  get regionArenaMaterials(): ChunkMaterial[] {
     if (!this.options.regionArenas) return [];
-    const materials: CustomChunkShaderMaterial[] = [];
+    const materials: ChunkMaterial[] = [];
     for (const bucket of ARENA_BUCKETS) {
       const material = this.chunkRenderer.materials.get(bucket);
       if (material) materials.push(material);
@@ -706,14 +854,18 @@ export class World<T = any> extends Scene implements NetIntercept {
    * {@link WorldClientOptions.meshApplyBudgetMs}. Urgent results and results
    * arriving before the first {@link update} tick bypass this queue.
    */
-  private pendingMeshResults: {
-    cx: number;
-    cz: number;
-    level: number;
-    geometries: GeometryProtocol[];
-    connectivity: number;
-    generation: number;
-  }[] = [];
+  private pendingMeshResults: PendingMeshResult[] = [];
+
+  /**
+   * The same, for sections with nothing on screen yet. They apply ahead of
+   * rebuilds (`FRESH_APPLIES_PER_REBUILD`): one apply uploads a whole
+   * section, a frame's budget fits one or two, and while a stream of
+   * changes kept rebuilding the sections it touched (a forest burning),
+   * ground the player had just come to waited its turn behind every one of
+   * them: 21 s to draw what took under a second with nothing burning.
+   */
+  private pendingFreshMeshResults: PendingMeshResult[] = [];
+  private freshAppliesInARow = 0;
 
   /** The render loop has driven at least one {@link update} tick. */
   private isTicking = false;
@@ -814,6 +966,40 @@ export class World<T = any> extends Scene implements NetIntercept {
    */
   public lightCones = new LightCones();
 
+  private shadingInputsCache: ChunkShadingInputs | null = null;
+  private static nextShadingId = 1;
+
+  /**
+   * What every chunk material of this world reads alike: its uniforms, the
+   * sun's cascades, the cones, the clustered lights and the sway table, as
+   * TSL nodes. Made once, after the renderers they come from.
+   */
+  get shadingInputs(): ChunkShadingInputs {
+    this.shadingInputsCache ??= {
+      id: World.nextShadingId++,
+      chunk: this.chunkRenderer.uniforms,
+      lighting: this.chunkRenderer.shaderLightingUniforms,
+      cones: this.lightCones.uniforms,
+      local: this.localLights.shadingInputs,
+      swayTable: this.swayProfileTable,
+      blended: this.orderIndependent
+        ? {
+            phase: this.orderIndependent.uniforms.phase,
+            separatorDepth: this.orderIndependent.uniforms.separatorDepth,
+            separatorBias: this.orderIndependent.uniforms.separatorBias,
+          }
+        : null,
+    };
+    return this.shadingInputsCache;
+  }
+
+  /**
+   * Every drawn mesh in the world whose material neither takes the light
+   * cones nor is exempt from them: what a flashlight would leave dark.
+   * Empty when every lighting path is covered; the in-world gate for it.
+   */
+  auditLightCones = () => auditLightCones(this);
+
   /**
    * Local light emitters: block-anchored sources scanned out of chunks plus
    * game-registered dynamic sources, clustered into the chunk shaders. The
@@ -845,6 +1031,8 @@ export class World<T = any> extends Scene implements NetIntercept {
   private waterRefractionFrame = -1;
   /** The copy the water refracts when the frame drawn before it is copied. */
   private refractionCapture!: FramebufferTexture;
+  /** The format of the target {@link refractionCapture} was copied from. */
+  private refractionSourceKey = "";
   private waterDepth!: WaterDepthPass;
   private sceneDepthCopy!: SceneDepthCopy;
 
@@ -897,54 +1085,35 @@ export class World<T = any> extends Scene implements NetIntercept {
     return this.aabbOverrideOwners.get(ChunkUtils.getVoxelName(voxel));
   };
 
-  private syncSceneColorTexture(texture: Texture) {
-    this.chunkRenderer.materials.forEach((material) => {
-      const sceneColorUniform = material.uniforms.uSceneColor;
-      if (sceneColorUniform) {
-        sceneColorUniform.value = texture;
-      }
-    });
-
-    this.chunkPipeline.forEachLoaded((chunk) => {
-      chunk.group.traverse((object) => {
-        if (!(object instanceof Mesh)) {
-          return;
-        }
-
-        const material = object.material;
-        if (
-          material instanceof ShaderMaterial &&
-          material.uniforms.uSceneColor
-        ) {
-          material.uniforms.uSceneColor.value = texture;
-        }
-      });
-    });
+  /**
+   * The frame's depth for the water's depth haze and the tank windows
+   * (`SceneDepthCopy`). Call with the scene's target bound, before the water
+   * draws.
+   */
+  /**
+   * The copy of the scene's depth made as the blended layers opened, for
+   * the cloud deck's march: the same depth it would copy again for itself.
+   */
+  private lendSceneDepthToClouds(renderer: Renderer) {
+    const { sceneDepth, sceneDepthReady } = this.chunkRenderer.uniforms;
+    if (sceneDepthReady.value < 0.5) return;
+    this.volumetricClouds?.borrowDepth(renderer, sceneDepth.value);
   }
 
-  /**
-   * The frame's depth for the tank windows, while water held by one is in
-   * view (`SceneDepthCopy`). Call with the scene's target bound, before the
-   * water draws.
-   */
-  private captureSceneDepth(
-    renderer: WebGLRenderer,
-    target: WebGLRenderTarget | null,
-  ) {
-    if (this.chunkRenderer.uniforms.waterExitReady.value < 0.5) {
-      this.sceneDepthCopy.skip();
-      return;
-    }
+  private captureSceneDepth(renderer: Renderer, target: RenderTarget | null) {
     this.sceneDepthCopy.capture(renderer, target);
   }
 
-  private captureWaterRefraction(renderer: WebGLRenderer) {
-    this.captureSceneDepth(
-      renderer,
-      renderer.getRenderTarget() as WebGLRenderTarget | null,
-    );
+  /**
+   * The frame drawn so far, for the water to refract (and, from below, its
+   * Snell window): copied mid-pass the first time a fluid draws in a frame.
+   * Skipped with refraction off, and past the pixel budget, where the
+   * mid-pass copy's store and reload alone break the frame.
+   */
+  private captureWaterRefraction(renderer: Renderer) {
+    const target = renderer.getRenderTarget();
+    this.captureSceneDepth(renderer, target);
     const {
-      cameraSubmersion,
       sceneColor,
       sceneTextureSize,
       waterRefractionReady,
@@ -952,87 +1121,62 @@ export class World<T = any> extends Scene implements NetIntercept {
     } = this.chunkRenderer.uniforms;
 
     // Zero strength is a real kill switch: mark the capture stale so the
-    // shader's refraction branch turns off, and skip the mid-frame
-    // framebuffer copy (a full-pass stall on tile-based GPUs) entirely.
+    // shader's refraction branch turns off, and skip the copy entirely.
     if (waterRefractionStrength.value <= 0) {
       waterRefractionReady.value = 0;
       return;
     }
-    if (sceneColor.value !== this.refractionCapture) {
-      sceneColor.value = this.refractionCapture;
-      this.syncSceneColorTexture(this.refractionCapture);
-    }
+    const size = target
+      ? scratchSize.set(target.width, target.height)
+      : renderer.getDrawingBufferSize(scratchSize);
+    const width = Math.max(1, Math.floor(size.x));
+    const height = Math.max(1, Math.floor(size.y));
+    sceneTextureSize.value.set(width, height);
 
-    // Submerged, only the underside reads the capture (the scene above,
-    // bent by the ripples: the continuous ceiling or the Snell window); with
-    // it off or on the legacy look the copy is skipped. Thresholds mirror
-    // the shader's gates.
-    const undersideStyle =
-      this.chunkRenderer.shaderLightingUniforms.surfaceUndersideScale.value;
-    const isUndersideWindowReading =
-      (undersideStyle > 0.5 && undersideStyle < 1.5) || undersideStyle > 2.5;
-    if (cameraSubmersion.value >= 0.5 && !isUndersideWindowReading) {
-      return;
-    }
-
-    const renderTarget = renderer.getRenderTarget();
-    const isSRGBSource =
-      renderTarget !== null &&
-      renderTarget.texture.colorSpace === SRGBColorSpace;
-
-    let width: number;
-    let height: number;
-    if (renderTarget !== null) {
-      width = Math.max(1, Math.floor(renderTarget.width));
-      height = Math.max(1, Math.floor(renderTarget.height));
-      sceneTextureSize.value.set(width, height);
-    } else {
-      const size = renderer.getDrawingBufferSize(sceneTextureSize.value);
-      width = Math.max(1, Math.floor(size.x));
-      height = Math.max(1, Math.floor(size.y));
-    }
-
-    // Past this many pixels the mid-pass copy's store + reload alone breaks
-    // the frame budget (measured: fine at 7.5M, 33ms frames at 14.7M), so
-    // high-density screens trade the subtle displacement for a stable 60fps.
     if (width * height > WATER_OPTICS.refractionMaxDrawingBufferPixels) {
       waterRefractionReady.value = 0;
       return;
     }
 
-    const capture = this.refractionCapture;
-    const isCaptureSRGB = capture.colorSpace === SRGBColorSpace;
-
+    // three fixes a framebuffer texture's format when it first creates it:
+    // from the bound target on a copy, from the canvas on a draw that
+    // samples it. A capture bound before its first copy (a compile right
+    // after a resize) took the canvas format, and every copy from an sRGB
+    // scene target then failed ("formats do not match"). So the water binds
+    // a capture only once a copy has made it, and a new source format makes
+    // a new capture.
+    const source = target?.texture;
+    const sourceKey = source
+      ? `${source.format}|${source.type}|${source.colorSpace}`
+      : "frame";
+    let capture = this.refractionCapture;
     if (
       capture.image.width !== width ||
       capture.image.height !== height ||
-      isCaptureSRGB !== isSRGBSource
+      this.refractionSourceKey !== sourceKey
     ) {
+      if (sceneColor.value === capture) {
+        sceneColor.value = placeholderTexture("color");
+      }
       capture.dispose();
-      const recreated = makeSceneColorTexture(width, height, isSRGBSource);
-      this.refractionCapture = recreated;
-      sceneColor.value = recreated;
-      sceneTextureSize.value.set(width, height);
-      waterRefractionReady.value = 0;
+      capture = this.refractionCapture = makeSceneColorTexture(width, height);
+      this.refractionSourceKey = sourceKey;
       this.waterRefractionFrame = -1;
-      this.syncSceneColorTexture(recreated);
-      return;
     }
 
-    const frame = renderer.info.render.frame;
-    if (this.waterRefractionFrame === frame) {
-      return;
+    const frame = renderer.info.frame;
+    if (this.waterRefractionFrame !== frame) {
+      renderer.copyFramebufferToTexture(capture);
+      this.waterRefractionFrame = frame;
     }
-
-    renderer.copyFramebufferToTexture(capture);
+    sceneColor.value = capture;
     waterRefractionReady.value = 1;
-    this.waterRefractionFrame = frame;
   }
 
   private configureTransparentChunkMesh(
     mesh: Mesh,
     voxel: number,
-    material: CustomChunkShaderMaterial,
+    material: ChunkMaterial,
   ) {
     const block = this.getBlockByIdSafe(voxel);
     const isFluid = block?.isFluid ?? false;
@@ -1073,11 +1217,16 @@ export class World<T = any> extends Scene implements NetIntercept {
         }
 
         if (lifted) {
-          this.waterDepth.prepareDraw(renderer, camera, mesh, lifted);
+          this.waterDepth.prepareDraw(
+            callbackRenderer(renderer),
+            camera,
+            mesh,
+            lifted,
+          );
         }
 
         if (isFluid) {
-          this.captureWaterRefraction(renderer);
+          this.captureWaterRefraction(callbackRenderer(renderer));
         }
       };
     }
@@ -1094,7 +1243,7 @@ export class World<T = any> extends Scene implements NetIntercept {
    */
   private configureOrderIndependentMesh(
     mesh: Mesh,
-    material: CustomChunkShaderMaterial,
+    material: ChunkMaterial,
     isFluid: boolean,
   ) {
     mesh.renderOrder = transparentChunkRenderOrder(
@@ -1105,7 +1254,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       if (!mesh.userData.isVoxelBox) this.waterDepth.addWater(mesh);
       mesh.onBeforeRender = (renderer) => {
         if (!this.orderIndependent?.isOpen) {
-          this.captureWaterRefraction(renderer);
+          this.captureWaterRefraction(callbackRenderer(renderer));
         }
       };
     } else {
@@ -1135,8 +1284,11 @@ export class World<T = any> extends Scene implements NetIntercept {
     let plan = texelPlanOf(base, classes, canCutSolidTexels(base));
     // A region arena cannot give the second draw a split needs (its
     // sections stop joining it, see batchedArenaBuckets); those already in
-    // it draw every texel with their material until they remesh.
-    if (plan === "split" && (mesh as BatchedMesh).isBatchedMesh) plan = "as-is";
+    // it draw every texel with their material until they remesh. A GPU
+    // bucket can: its layer draws the bucket's own packed list.
+    if (plan === "split" && (mesh as BatchedMesh).isBatchedMesh) {
+      plan = "as-is";
+    }
     if (plan === mesh.userData.texelPlan) return;
     const layer = split.apply(mesh, base, plan);
     const reveal = (mesh.userData.chunkReveal as { reveal: number } | undefined)
@@ -1157,7 +1309,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       hole: Math.max(material.alphaTest, 1 / 255),
       solid: this.seeThroughTexels?.cuts.solid ?? 1,
     };
-    const map = (material as CustomChunkShaderMaterial).map ?? null;
+    const map = (material as ChunkMaterial).map ?? null;
     const atlas = this.chunkRenderer.materials.get(SHARED_OPAQUE_MATERIAL_KEY)
       ?.map as AtlasTexture | undefined;
     if (!bucket || !atlas || map !== atlas) {
@@ -1200,18 +1352,163 @@ export class World<T = any> extends Scene implements NetIntercept {
   }
 
   /**
-   * Call once a frame with the camera the scene is about to render with,
-   * before that render. Drawing order-independently, it draws the depth of
-   * the water in view (the surface the blended layers are split at, see
-   * `OrderIndependentSeparator`), arms the accumulation for that camera,
-   * and re-plans the see-through meshes when a block texture was written
-   * since (a texture can gain or lose its translucent texels). Sorted, it
-   * draws the depth of the water near the panes in view (`WaterDepthPass`);
-   * a frame without it draws every pane before the water.
+   * Builds the local-light shadow frame's pipelines during a load warmup:
+   * the atlas cell clear, and the depth draws of the world's static casters
+   * around `casters.around` and of `casters.entities`, so the first torch to
+   * cast a shadow builds nothing in its frame. Once asked, the world also
+   * compiles the torch draw of each GPU terrain bucket made afterwards (a
+   * rare block's, met later) before that bucket shows.
    */
-  prepareTransparency(renderer: WebGLRenderer, camera: Camera) {
+  compileLocalShadowPrograms(
+    renderer: Renderer,
+    casters: Parameters<LocalLights["compileShadowPrograms"]>[1] = {},
+  ) {
+    this.localShadowProgramRenderer = renderer;
+    // Every shared GPU terrain bucket draws in a torch's cells wherever the
+    // torch is, whether or not its sections near the player have landed.
+    const always = [...this.gpuTerrainCulls.members].map((b) => b.mesh);
+    return this.localLights.compileShadowPrograms(renderer, {
+      ...casters,
+      always: [...(casters?.always ?? []), ...always],
+    });
+  }
+
+  /**
+   * Makes the shared GPU terrain buckets (the opaque blocks, the cutouts,
+   * the plants and the tufts) and compiles their cull kernels, for a load
+   * warmup that then compiles their draws with the scene. Each is sized for
+   * a whole world's sections; made when its first section lands, the
+   * buffers were allocated and uploaded in one frame, often after the
+   * world showed (a world whose first window holds no leaves). A block's
+   * own bucket is left to its first section: there are many, most rare,
+   * and each starts small.
+   */
+  prepareSharedGpuTerrain(renderer: Renderer): Promise<unknown> {
+    if (!this.options.regionArenas) return Promise.resolve();
+    const compiles: Promise<void>[] = [];
+    for (const bucket of this.batchedArenaBuckets()) {
+      if (!GPU_TERRAIN_BUCKETS.has(bucket)) continue;
+      if (!this.chunkRenderer.materials.has(bucket)) continue;
+      const arenas = this.ensureRegionArenas(bucket);
+      if (arenas instanceof GpuTerrainArenas) {
+        compiles.push(arenas.bucket.compileCulls(renderer));
+      }
+    }
+    compiles.push(...this.prepareGpuTerrainStates(renderer));
+    // Every bucket made from here on (a block's own, at its first section)
+    // compiles its kernels before it draws.
+    this.gpuTerrainRenderer = renderer;
+    return Promise.all(compiles);
+  }
+
+  /**
+   * Makes, for the load warmup to compile with the scene, one block bucket
+   * of every draw state no bucket draws yet. A see-through block's own
+   * bucket draws a fork of its material, and the first bucket of a state
+   * (its program and render state) built that state's pipelines in the
+   * frame it first drew: a first stained glass or a first glowing plant
+   * met in play. Later buckets of the state reuse them. There are a few
+   * such states among a world's hundreds of blocks; each stand-in is the
+   * real bucket of its block, made small, laid out as its sections will
+   * be: quantized like the shared opaque bucket's, or with the float
+   * positions of the blocks the sorter rewrites (fluids, glass that writes
+   * no depth), as the material says (`userData.isQuantized`).
+   */
+  private prepareGpuTerrainStates(renderer: Renderer): Promise<void>[] {
+    // Quantized: the shared opaque bucket's own layout once its land has
+    // meshed, else the chunk stand-in's (with the climate tint), which a
+    // load that reaches here before any land meshed still has. Float: the
+    // stand-in's.
+    const shared = this.arenaSets.get(SHARED_OPAQUE_MATERIAL_KEY);
+    const isSharedLaidOut =
+      shared instanceof GpuTerrainArenas && shared.bucket.hasLayout;
+    const quantized = isSharedLaidOut
+      ? shared.bucket.mesh.geometry
+      : makeChunkStandInGeometry({ isQuantized: true });
+    const float = makeChunkStandInGeometry({ isQuantized: false });
+    const stateOf = (material: ChunkMaterial, block: Block) =>
+      [
+        material.customProgramCacheKey(),
+        material.transparent,
+        material.side,
+        material.blending,
+        material.depthWrite,
+        material.depthTest,
+        material.alphaTest > 0,
+        block.isPlant,
+        block.isFluid,
+      ].join("/");
+    const drawn = new Set<string>();
+    for (const [bucket, arenas] of this.arenaSets) {
+      const material = this.chunkRenderer.materials.get(bucket);
+      const block = this.getBlockByIdSafe(Number(bucket));
+      if (arenas instanceof GpuTerrainArenas && material && block) {
+        drawn.add(stateOf(material, block));
+      }
+    }
+    const compiles: Promise<void>[] = [];
+    for (const [bucket, material] of this.chunkRenderer.materials) {
+      if (this.arenaSets.has(bucket)) continue;
+      const voxel = Number(bucket);
+      const block = Number.isInteger(voxel)
+        ? this.getBlockByIdSafe(voxel)
+        : null;
+      if (!block || !this.isBlockGpuBucket(bucket, voxel)) continue;
+      const state = stateOf(material, block);
+      if (drawn.has(state)) continue;
+      drawn.add(state);
+      // Small, unless it is a fluid's: water spans oceans.
+      const arenas = this.makeGpuTerrain(
+        bucket,
+        block.isFluid ? undefined : GPU_TERRAIN_STAND_IN_CAPACITY,
+        false,
+      );
+      arenas.bucket.adoptLayout(
+        material.userData.isQuantized === true ? quantized : float,
+      );
+      this.arenaSets.set(bucket, arenas);
+      compiles.push(arenas.bucket.compileCulls(renderer));
+    }
+    if (!isSharedLaidOut) quantized.dispose();
+    float.dispose();
+    return compiles;
+  }
+
+  /**
+   * Links the water depth pass's programs for every fluid chunk material,
+   * so a fluid whose water first loads in play does not link them in a
+   * frame (see `WaterDepthPass.compileFor`). Call it in the load, once the
+   * chunk materials are made.
+   */
+  compileWaterDepthPrograms(renderer: Renderer, camera: Camera) {
+    const fluids: ChunkMaterial[] = [];
+    for (const material of this.chunkRenderer.materials.values()) {
+      if (material.userData.isFluid === true) fluids.push(material);
+    }
+    return this.waterDepth.compileFor(renderer, camera, fluids);
+  }
+
+  /**
+   * Draws this world from `camera` into `target` (null: the canvas), once a
+   * frame. Drawing order-independently, it first draws the depth of the
+   * water in view (the surface the blended layers are split at, see
+   * `OrderIndependentSeparator`), re-plans the see-through meshes when a
+   * block texture was written since (a texture can gain or lose its
+   * translucent texels), then draws the scene in the accumulation's passes
+   * (`OrderIndependentTransparency.render`); `target` must then hold a
+   * float depth texture. Sorted, it draws the depth of the water near the
+   * panes in view (`WaterDepthPass`) and then the scene.
+   */
+  renderFrame(renderer: Renderer, camera: Camera, target: RenderTarget | null) {
+    // The GPU terrain's culls for this view, before any pass opens. A cull
+    // asked for by the first bucket to draw runs in the middle of that
+    // pass: the renderer ends it, computes, and opens it again, and a pass
+    // the size of the frame was stored and loaded back for nothing.
+    this.gpuTerrainCulls.cullFor(renderer, camera);
     if (!this.orderIndependent) {
       this.waterDepth.render(renderer, camera);
+      renderer.setRenderTarget(target);
+      renderer.render(this, camera);
       return;
     }
     if (this.seeThroughPlanGeneration !== this.blockTextureGeneration) {
@@ -1219,7 +1516,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       for (const mesh of this.seeThroughMeshes) this.planSeeThroughTexels(mesh);
     }
     // The bands only exist in a sort that asks this world for them; a host
-    // sort without it would leave the cutouts inside the accumulation.
+    // sort without it would leave the cutouts among the blended layers.
     if (this.orderIndependentSort?.camera !== camera) {
       this.orderIndependentSort = {
         camera,
@@ -1228,7 +1525,38 @@ export class World<T = any> extends Scene implements NetIntercept {
     }
     renderer.setTransparentSort(this.orderIndependentSort.sort);
     this.waterDepth.render(renderer, camera, "all");
-    this.orderIndependent.arm(renderer, camera);
+    if (!target) {
+      renderer.setRenderTarget(null);
+      renderer.render(this, camera);
+      return;
+    }
+    this.orderIndependent.render(renderer, this, camera, target);
+  }
+
+  /**
+   * The passes this world's frame draws in for a scene drawn into `target`
+   * (`renderFrame`): the scene pass, the blended accumulation (null when
+   * the world draws its layers sorted) and a shadow cascade, each as the
+   * target bound and the outputs laid over it (a cascade also with the
+   * camera and scenes it draws in). A pipeline is built for the pass it
+   * draws in, so a warmup compiles each material for each of these.
+   */
+  compilePasses(target: RenderTarget | null) {
+    const oit = this.orderIndependent;
+    return {
+      main: { target, mrt: null },
+      blended: oit && target ? oit.accumulationPass(target) : null,
+      shadow: {
+        target: this.csmRenderer?.casterTarget ?? null,
+        mrt: null,
+        view: this.csmRenderer?.casterView ?? null,
+      },
+      isBlended: (material: Material) =>
+        !!oit &&
+        material.transparent &&
+        !material.depthWrite &&
+        oit.adopt(material),
+    };
   }
 
   /**
@@ -1270,7 +1598,7 @@ export class World<T = any> extends Scene implements NetIntercept {
    * directly, so nothing is copied. It reads the target while the blended
    * layers draw into the accumulation, never while it is bound.
    */
-  private pointWaterRefractionAt(target: WebGLRenderTarget) {
+  private pointWaterRefractionAt(target: RenderTarget) {
     const {
       sceneColor,
       sceneTextureSize,
@@ -1281,10 +1609,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       waterRefractionReady.value = 0;
       return;
     }
-    if (sceneColor.value !== target.texture) {
-      sceneColor.value = target.texture;
-      this.syncSceneColorTexture(target.texture);
-    }
+    sceneColor.value = target.texture;
     sceneTextureSize.value.set(target.width, target.height);
     waterRefractionReady.value = 1;
   }
@@ -1349,7 +1674,7 @@ export class World<T = any> extends Scene implements NetIntercept {
   /**
    * The voxel cache that stores previous values.
    */
-  private oldBlocks: BoundedLruMap<string, number[]>;
+  private oldBlocks: VoxelHistory;
 
   /**
    * Cache for block meshes created by makeBlockMesh with cached option. Each
@@ -1403,7 +1728,7 @@ export class World<T = any> extends Scene implements NetIntercept {
    * Every per-voxel isolated-face material and what it wears, behind
    * {@link textureCensus} and {@link fillUnpaintedSurfaces}.
    */
-  private isolatedFaces = new IsolatedFaceLedger<CustomChunkShaderMaterial>();
+  private isolatedFaces = new IsolatedFaceLedger<ChunkMaterial>();
   /** Own-texture face defaults painted by a fallback fill, not their art. */
   private fallbackOwnFaceKeys = new Set<string>();
 
@@ -1511,22 +1836,27 @@ export class World<T = any> extends Scene implements NetIntercept {
 
   /**
    * Blocks whose materials were rewritten through
-   * {@link customizeMaterialShaders}. A customized block cannot share a
-   * bucket material — its shader is its own — so the bucket resolution in
+   * {@link customizeMaterial}. A customized block cannot share a bucket
+   * material (its shading is its own), so the bucket resolution in
    * {@link makeChunkMaterialKey} sends it back to its per-id material.
    */
   private customMaterialBlockIds = new Set<number>();
 
   /**
-   * Flat vec4-pair table behind the shared cutout buckets' sway shader; see
-   * {@link createSwayTableShader}. Slot 0 stays zeroed as the "no sway"
-   * profile.
+   * The vec4-pair table the shared cutout buckets sway by (params: speed,
+   * amplitude, scale, yScale; flags: rooted, cross shading, root height in
+   * the cell), indexed by
+   * each vertex's sway profile (its quantized position's fourth lane,
+   * vertex-layout.ts). Slot 0 stays zeroed as the "no
+   * sway" profile.
    */
-  readonly swayProfileTable: Uniform;
+  readonly swayProfileTable: ArrayUniform<Vector4, "vec4">;
 
   private swayProfileCount = 1;
   private swayProfileIndexBySignature = new Map<string, number>();
   private swayProfileIndexByVoxel = new Map<number, number>();
+  /** `swaysAsOne` of each block asked so far, by voxel id. */
+  private swaysAsOneByVoxel = new Map<number, boolean>();
 
   private meshWorkerPool!: WorkerPool;
   private urgentMeshWorkerPool!: WorkerPool;
@@ -1536,21 +1866,31 @@ export class World<T = any> extends Scene implements NetIntercept {
   private textureLoaderLastMap: Record<string, Date> = {};
 
   private isTrackingChunks = false;
-  private activeBlockUpdateSource: "client" | "server" | null = null;
+  /** Whether the update being written is one this client made itself. */
+  private isActiveBlockUpdateOwnEdit = false;
 
   private blockUpdatesQueue: BlockUpdateWithSource[] = [];
+  /**
+   * Where the queue's unapplied updates begin. A slice moves this on instead
+   * of cutting the applied ones off the array's front, which shifted the
+   * whole backlog (hundreds of thousands of entries under a mass edit) twice
+   * every frame; the applied front is dropped once it is most of the array.
+   */
+  private blockUpdatesQueueHead = 0;
+
+  private get queuedBlockUpdates(): number {
+    return this.blockUpdatesQueue.length - this.blockUpdatesQueueHead;
+  }
   private blockUpdatesToEmit: BlockUpdate[] = [];
   /** Replayed through the normal ingest path when each chunk's data lands. */
   private heldServerUpdates = new HeldServerUpdates();
 
   private borderSwapHold = new BorderSwapHold<GeometryProtocol[]>();
 
-  private voxelDeltas = new Map<string, VoxelDelta[]>();
-
-  /** Largest chunk count any single light job has serialized this session. */
+  /** Most chunks any one light snapshot has copied this session. */
   private lightJobHighWaterChunks = 0;
-  private deltaSequenceCounter = 0;
-  private cleanupDeltasInterval: number | null = null;
+  /** Bytes of chunk copies the light workers hold right now. */
+  private lightSnapshotBytesInFlight = 0;
   private stopStatsSync: (() => void) | null = null;
   private isDisposed = false;
   /** Callbacks that end with this world; see {@link onDispose}. */
@@ -1581,7 +1921,6 @@ export class World<T = any> extends Scene implements NetIntercept {
   private memoryPressureMonitor: MemoryPressureMonitor;
 
   private accumulatedLightOps: LightOperations | null = null;
-  private accumulatedStartSequenceId = 0;
   /**
    * The clock chunk shaders animate on (waves, sway, flicker, animated
    * atlas frames): the shared clock, slewed and wrapped for the GPU, so
@@ -1596,6 +1935,10 @@ export class World<T = any> extends Scene implements NetIntercept {
    */
   constructor(options: Partial<WorldOptions> = {}) {
     super();
+
+    // Material hooks (lazy face animation, display copies following their
+    // face material) only fire under WebGPU once this is installed.
+    installMaterialRenderHooks();
 
     // The world scene sits at the origin and never moves, and leaving its
     // matrix on auto is not free: `Object3D.updateMatrix` unconditionally
@@ -1612,14 +1955,24 @@ export class World<T = any> extends Scene implements NetIntercept {
       ...options,
     });
 
-    const maxMeshWorkers = Math.min(navigator.hardwareConcurrency ?? 4, 4);
+    const maxMeshWorkers = Math.max(
+      1,
+      Math.min(navigator.hardwareConcurrency ?? 4, this.options.maxMeshWorkers),
+    );
     const { maxQueuedWorkerJobs } = this.options;
 
-    this.swayProfileTable = new Uniform(
-      new Float32Array(this.options.swayProfileCapacity * 8),
+    this.swayProfileTable = arrayUniform(
+      Array.from(
+        { length: this.options.swayProfileCapacity * 2 },
+        () => new Vector4(),
+      ),
+      "vec4",
     );
 
-    this.oldBlocks = new BoundedLruMap(this.options.maxVoxelHistoryVoxels);
+    this.oldBlocks = new VoxelHistory(
+      this.options.maxVoxelHistoryVoxels,
+      this.options.maxVoxelHistoryPerVoxel,
+    );
 
     this.meshWorkerPool = new WorkerPool(MeshWorker, {
       maxWorker: maxMeshWorkers,
@@ -1653,7 +2006,6 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     this.setupComponents();
     this.setupUniforms();
-    this.startDeltaCleanup();
 
     // Fires at the start of every scene render (shadow cascades included),
     // which is the earliest point with a renderer in hand: animated atlas
@@ -1664,9 +2016,9 @@ export class World<T = any> extends Scene implements NetIntercept {
     const drawingBuffer = new Vector2();
     this.onBeforeRender = (renderer) => {
       this.animatedAtlasTextures.forEach((texture) =>
-        texture.flushAnimationPatches(renderer),
+        texture.flushAnimationPatches(callbackRenderer(renderer)),
       );
-      renderer.getDrawingBufferSize(drawingBuffer);
+      callbackRenderer(renderer).getDrawingBufferSize(drawingBuffer);
       this.localLights.setRenderPixels(drawingBuffer.x * drawingBuffer.y);
     };
 
@@ -1747,10 +2099,6 @@ export class World<T = any> extends Scene implements NetIntercept {
     this.chunkRenderer.uniforms.waterNormalMap.value?.dispose();
     this.sky.dispose();
 
-    if (this.cleanupDeltasInterval !== null) {
-      clearInterval(this.cleanupDeltasInterval);
-      this.cleanupDeltasInterval = null;
-    }
     this.stopStatsSync?.();
     this.stopStatsSync = null;
 
@@ -1825,21 +2173,18 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     const droppedMeshJobs = this.meshWorkerPool.drainQueue();
 
-    const queuedPayloads = this.lightWorkerPool.queue
-      .map(
-        (job) =>
-          job.message as {
-            type?: string;
-            color?: LightColor;
-            lightOps?: LightJob["lightOps"];
-          },
-      )
-      .filter(
-        (message): message is Pick<LightJob, "color" | "lightOps"> =>
-          message.type === "batchOperations" &&
-          message.color !== undefined &&
-          message.lightOps !== undefined,
-      );
+    const queuedPayloads = this.lightWorkerPool.queue.flatMap((job) => {
+      const message = job.message as {
+        type?: string;
+        jobs?: { color: LightColor; seeds: Int32Array }[];
+      };
+      if (message.type !== "batchOperations") return [];
+      // Still waiting for a worker, so its seeds have not been handed over.
+      return (message.jobs ?? []).map(({ color, seeds }) => ({
+        color,
+        lightOps: unpackLightSeeds(seeds),
+      }));
+    });
     const pendingJobs = this.lightJobQueue;
     const deferredJobs = [...pendingJobs, ...queuedPayloads];
 
@@ -1854,19 +2199,6 @@ export class World<T = any> extends Scene implements NetIntercept {
       (this.accumulatedLightOps
         ? countLightSeeds(this.accumulatedLightOps)
         : 0) - seedsBefore;
-
-    // The worker replays voxel deltas newer than the start id over its chunk
-    // snapshot, so the folded work keeps the earliest id it was built with.
-    const startSequenceIds = pendingJobs.map((job) => job.startSequenceId);
-    if (queuedPayloads.length > 0 && this.activeLightBatch) {
-      startSequenceIds.push(this.activeLightBatch.startSequenceId);
-    }
-    if (seedsBefore > 0) {
-      startSequenceIds.push(this.accumulatedStartSequenceId);
-    }
-    if (startSequenceIds.length > 0) {
-      this.accumulatedStartSequenceId = Math.min(...startSequenceIds);
-    }
 
     this.lightJobQueue = [];
     const freedLightPayloads = this.lightWorkerPool.drainQueue();
@@ -1900,23 +2232,6 @@ export class World<T = any> extends Scene implements NetIntercept {
       return;
     }
     this.lightJobsCompleteResolvers.splice(0).forEach((resolve) => resolve());
-  }
-
-  private startDeltaCleanup() {
-    this.cleanupDeltasInterval = setInterval(() => {
-      const now = performance.now();
-      const cutoff = now - this.options.deltaRetentionTime;
-
-      this.voxelDeltas.forEach((deltas, chunkName) => {
-        const filtered = deltas.filter((d) => d.timestamp > cutoff);
-
-        if (filtered.length === 0) {
-          this.voxelDeltas.delete(chunkName);
-        } else if (filtered.length < deltas.length) {
-          this.voxelDeltas.set(chunkName, filtered);
-        }
-      });
-    }, 1000) as unknown as number;
   }
 
   private async dispatchMeshWorker(
@@ -2276,11 +2591,8 @@ export class World<T = any> extends Scene implements NetIntercept {
     // faces read their texels through, so its textures ride it wherever the
     // caller moves or turns it.
     const texelFrame = new VoxelBoxTexelFrame(box.origin, group);
-    const forks = new Map<
-      CustomChunkShaderMaterial,
-      CustomChunkShaderMaterial
-    >();
-    const ownMaterial = (material: CustomChunkShaderMaterial) => {
+    const forks = new Map<ChunkMaterial, ChunkMaterial>();
+    const ownMaterial = (material: ChunkMaterial) => {
       let fork = forks.get(material);
       if (!fork) {
         fork = forkVoxelBoxMaterial(material, texelFrame);
@@ -2314,7 +2626,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       ];
       const buckets = new Map<
         string,
-        { material: CustomChunkShaderMaterial; pieces: Piece[] }
+        { material: ChunkMaterial; pieces: Piece[] }
       >();
       for (const geo of geometries) {
         const at = geo.at && geo.at.length ? geo.at : undefined;
@@ -2489,7 +2801,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     group: Group;
     pieces: (BufferGeometry | null)[];
     key: string;
-    material: CustomChunkShaderMaterial;
+    material: ChunkMaterial;
     voxels: Set<number>;
     offset: Coords3;
     geometriesToDispose: BufferGeometry[];
@@ -2545,7 +2857,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     const geometry = new BufferGeometry();
     geometry.setAttribute(
       "position",
-      new BufferAttribute(canonical.positions, 3),
+      this.chunkPositionAttribute(canonical.positions, canonical.voxel),
     );
     geometry.setAttribute(
       "uv",
@@ -2570,25 +2882,24 @@ export class World<T = any> extends Scene implements NetIntercept {
         positionBias: isQuantized ? POSITION_BLOCK_BIAS : 0,
         chunkSize: this.options.chunkSize,
         cornersAt: (cx, cz) => this.getChunkByCoords(cx, cz)?.biomeTints,
+        waterCornersAt: (cx, cz) => this.getChunkByCoords(cx, cz)?.waterTints,
       }),
     );
     geometry.setIndex(new BufferAttribute(canonical.indices, 1));
     if (canonical.normals && canonical.normals.length > 0) {
+      // Byte normals four-wide, as a chunk's (vertex-layout).
       geometry.setAttribute(
         "normal",
-        new BufferAttribute(canonical.normals, 3, isQuantized),
+        isQuantized
+          ? new BufferAttribute(
+              padByteVectors(canonical.normals as Int8Array),
+              BYTE_VECTOR_STRIDE,
+              true,
+            )
+          : new BufferAttribute(canonical.normals, 3),
       );
     } else {
-      computeFlatNormals(geometry);
-    }
-    if (
-      !this.customMaterialBlockIds.has(canonical.voxel) &&
-      sharedCutoutMaterialKeyFor(this.getBlockById(canonical.voxel))
-    ) {
-      const profiles = new Uint8Array(canonical.positions.length / 3).fill(
-        this.swayProfileIndexByVoxel.get(canonical.voxel) ?? 0,
-      );
-      geometry.setAttribute("swayProfile", new BufferAttribute(profiles, 1));
+      computeFlatNormals(geometry, canonical.positions);
     }
     return geometry;
   }
@@ -2900,9 +3211,10 @@ export class World<T = any> extends Scene implements NetIntercept {
     const mat = this.getBlockFaceMaterial(block.id, face.name, voxel);
     let isolatedMat = mat;
     if (!isolatedMat) {
-      isolatedMat = makeChunkShaderMaterial(this);
+      isolatedMat = makeChunkMaterial(this);
       if (!isMainThreadSortedBlock(block)) {
-        applyQuantizedPositionDefine(isolatedMat, this.chunkPositionUnits);
+        isolatedMat.positionUnits = this.chunkPositionUnits;
+        isolatedMat.userData.isQuantized = true;
       }
     }
 
@@ -3251,8 +3563,6 @@ export class World<T = any> extends Scene implements NetIntercept {
 
           mat.map.dispose();
           mat.map = atlas;
-          mat.uniforms.map = { value: atlas };
-          mat.needsUpdate = true;
         } else {
           throw new Error(
             `Cannot animate face "${face.name}" on block "${block.name}" because it does not have a texture.`,
@@ -3558,10 +3868,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     const oldVoxel = chunk.getVoxel(px, py, pz);
     chunk.setVoxel(px, py, pz, voxel);
 
-    if (oldVoxel !== voxel) {
-      this.recordVoxelDelta(px, py, pz, { oldVoxel, newVoxel: voxel });
-      this.trackChunkAt(px, py, pz);
-    }
+    if (oldVoxel !== voxel) this.trackChunkAt(px, py, pz);
   }
 
   /**
@@ -3631,7 +3938,6 @@ export class World<T = any> extends Scene implements NetIntercept {
       oldRotation.value !== rotation.value ||
       oldRotation.yRotation !== rotation.yRotation
     ) {
-      this.recordVoxelDelta(px, py, pz, { oldRotation, newRotation: rotation });
       this.trackChunkAt(px, py, pz);
     }
   }
@@ -3659,10 +3965,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     const oldStage = chunk.getVoxelStage(px, py, pz);
     chunk.setVoxelStage(px, py, pz, stage);
 
-    if (oldStage !== stage) {
-      this.recordVoxelDelta(px, py, pz, { oldStage, newStage: stage });
-      this.trackChunkAt(px, py, pz);
-    }
+    if (oldStage !== stage) this.trackChunkAt(px, py, pz);
   }
 
   /**
@@ -3867,14 +4170,12 @@ export class World<T = any> extends Scene implements NetIntercept {
    * @returns
    */
   getPreviousValueAt(px: number, py: number, pz: number, count = 1) {
-    const name = ChunkUtils.getVoxelName([px | 0, py | 0, pz | 0]);
-    const arr = this.oldBlocks.get(name) || [];
-    return arr[arr.length - count] || 0;
+    return this.oldBlocks.previous(`${px | 0}|${py | 0}|${pz | 0}`, count);
   }
 
   /**
-   * Remember the value a voxel held before this change, evicting the
-   * least-recently-touched voxels once the cache is full. A session that
+   * Remember the value a voxel held before this change, dropping the
+   * voxels first recorded longest ago once the store is full. A session that
    * carves thousands of voxels would otherwise keep one string key and one
    * growing array per voxel it ever edited, forever.
    */
@@ -3884,18 +4185,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     vz: number,
     oldValue: number,
   ) {
-    const { maxVoxelHistoryPerVoxel } = this.options;
-    if (maxVoxelHistoryPerVoxel <= 0) return;
-
-    const name = ChunkUtils.getVoxelName([vx, vy, vz]);
-    const history = this.oldBlocks.get(name) ?? [];
-
-    history.push(oldValue);
-    if (history.length > maxVoxelHistoryPerVoxel) {
-      history.splice(0, history.length - maxVoxelHistoryPerVoxel);
-    }
-
-    this.oldBlocks.set(name, history);
+    this.oldBlocks.record(`${vx | 0}|${vy | 0}|${vz | 0}`, oldValue);
   }
 
   getBlockOf(idOrName: number | string) {
@@ -4370,12 +4660,16 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     const ignoreList = new Set(options.ignoreList || []);
 
+    // The ray reads each voxel's boxes and moves on, so a skipped voxel
+    // answers with one shared list and a plain block with boxes that the
+    // next voxel reuses: a light sample's ray made a rotation, a list and a
+    // box for every voxel it crossed.
     return raycast(
       (wx, wy, wz) => {
         const block = this.getBlockAt(wx, wy, wz);
 
         if (!block) {
-          return [];
+          return NO_COLLISION_BOXES;
         }
 
         const {
@@ -4390,7 +4684,7 @@ export class World<T = any> extends Scene implements NetIntercept {
         } = block;
 
         if (ignoreList.has(id)) {
-          return [];
+          return NO_COLLISION_BOXES;
         }
 
         if (isDynamic && !dynamicFn) {
@@ -4404,7 +4698,7 @@ export class World<T = any> extends Scene implements NetIntercept {
           (isPassable && ignorePassables) ||
           (isSeeThrough && ignoreSeeThrough)
         ) {
-          return [];
+          return NO_COLLISION_BOXES;
         }
 
         const vx = Math.floor(wx);
@@ -4417,6 +4711,23 @@ export class World<T = any> extends Scene implements NetIntercept {
           if (override) {
             return override;
           }
+        }
+
+        const isPlain =
+          !isDynamic && !(dynamicPatterns && dynamicPatterns.length > 0);
+        const chunk = isPlain ? this.getChunkByPosition(vx, vy, vz) : null;
+        if (chunk) {
+          return this.placeTurnedBoxes(
+            block,
+            aabbs,
+            chunk,
+            chunk.getRawValue(vx, vy, vz),
+            vx,
+            vy,
+            vz,
+            this.raycastBoxes,
+            this.raycastList,
+          );
         }
 
         const rotation = this.getVoxelRotationAt(wx, wy, wz);
@@ -4524,10 +4835,152 @@ export class World<T = any> extends Scene implements NetIntercept {
     if (isPassable || isFluid) return [];
 
     const rotation = this.voxelRotationOf(block, chunk, vx, vy, vz);
-    return aabbs.map((aabb) =>
-      rotation.rotateAABB(aabb).translate([vx, vy, vz]),
+    const turned = this.turnedAabbsOf(block, aabbs, rotation);
+    const boxes = new Array<AABB>(turned.length);
+    for (let i = 0; i < turned.length; i++) {
+      const box = turned[i];
+      boxes[i] = new AABB(
+        box.minX + vx,
+        box.minY + vy,
+        box.minZ + vz,
+        box.maxX + vx,
+        box.maxY + vy,
+        box.maxZ + vz,
+      );
+    }
+    return boxes;
+  };
+
+  /**
+   * Each block's own collision boxes as a rotation turns them, in the
+   * voxel's space: the same for every voxel of that block and rotation, so
+   * they are turned once. Turning them for every voxel a body's sweep asked
+   * about (each a dozen arrays and closures) was a fifth of everything the
+   * page allocated while a player stood in a village of logs and stairs.
+   */
+  private turnedAabbs = new WeakMap<Block, Map<number, AABB[]>>();
+
+  private turnedAabbsOf(
+    block: Block,
+    aabbs: AABB[],
+    rotation: BlockRotation,
+  ): AABB[] {
+    let byRotation = this.turnedAabbs.get(block);
+    if (!byRotation) this.turnedAabbs.set(block, (byRotation = new Map()));
+    // The rotation's axis and its sixteenth of a turn about it.
+    const key =
+      rotation.value * 64 +
+      (Math.round((rotation.yRotation * 16) / (Math.PI * 2)) & 63);
+    let turned = byRotation.get(key);
+    if (!turned) {
+      turned = aabbs.map((aabb) => rotation.rotateAABB(aabb));
+      byRotation.set(key, turned);
+    }
+    return turned;
+  }
+
+  /** The boxes and the list {@link collisionBoxesForSweep} hands out. */
+  private sweepBoxes: AABB[] = [];
+  private sweepList: AABB[] = [];
+
+  /**
+   * {@link getCollisionAABBsAt} for the physics engine, which reads a
+   * voxel's boxes and is done with them before it asks about the next
+   * voxel: the list and the boxes in it are the caller's to read until the
+   * next call, which reuses them. Never keep or change what this returns.
+   *
+   * A body's sweep asks about every voxel around it, several times a frame,
+   * most of them air: a new list for each, and new boxes for each solid
+   * one, was a fifth of everything the page allocated while a player stood
+   * still. The rare shapes (branches, blocks whose boxes depend on their
+   * neighbours) are answered as before, with lists of their own.
+   */
+  private collisionBoxesForSweep = (
+    vx: number,
+    vy: number,
+    vz: number,
+  ): AABB[] => {
+    const chunk = this.getChunkByPosition(vx, vy, vz);
+    if (!chunk) return NO_COLLISION_BOXES;
+
+    const raw = chunk.getRawValue(vx, vy, vz);
+    const block = this.getBlockByIdSafe(BlockUtils.extractID(raw));
+    if (!block) return NO_COLLISION_BOXES;
+
+    const { aabbs, isPassable, isFluid, dynamicPatterns } = block;
+    if (
+      block.branch ||
+      block.branchShell ||
+      (dynamicPatterns && dynamicPatterns.length > 0)
+    ) {
+      return this.getCollisionAABBsAt(vx, vy, vz);
+    }
+    if (isPassable || isFluid || aabbs.length === 0) return NO_COLLISION_BOXES;
+
+    return this.placeTurnedBoxes(
+      block,
+      aabbs,
+      chunk,
+      raw,
+      vx,
+      vy,
+      vz,
+      this.sweepBoxes,
+      this.sweepList,
     );
   };
+
+  /** As {@link turnedAabbs}, keyed by a voxel's raw rotation bits. */
+  private turnedAabbsByBits = new WeakMap<Block, Map<number, AABB[]>>();
+
+  /**
+   * A block's own boxes, turned as the voxel's rotation bits (`raw`'s) say
+   * and placed at the voxel, written into `list` from `pool`: both are the
+   * caller's to read until it next asks with the same pair.
+   */
+  private placeTurnedBoxes(
+    block: Block,
+    aabbs: AABB[],
+    chunk: Chunk,
+    raw: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    pool: AABB[],
+    list: AABB[],
+  ): AABB[] {
+    // The voxel's rotation bits name its turned boxes; the rotation itself
+    // is only made the first time a block is met turned that way.
+    const rotationBits = block.rotationBitsAreState ? 0 : (raw >> 16) & 0xff;
+    let byRotation = this.turnedAabbsByBits.get(block);
+    if (!byRotation) {
+      this.turnedAabbsByBits.set(block, (byRotation = new Map()));
+    }
+    let turned = byRotation.get(rotationBits);
+    if (!turned) {
+      const rotation = this.voxelRotationOf(block, chunk, vx, vy, vz);
+      turned = aabbs.map((aabb) => rotation.rotateAABB(aabb));
+      byRotation.set(rotationBits, turned);
+    }
+
+    list.length = turned.length;
+    for (let i = 0; i < turned.length; i++) {
+      const from = turned[i];
+      const box = (pool[i] ??= new AABB(0, 0, 0, 0, 0, 0));
+      box.minX = from.minX + vx;
+      box.minY = from.minY + vy;
+      box.minZ = from.minZ + vz;
+      box.maxX = from.maxX + vx;
+      box.maxY = from.maxY + vy;
+      box.maxZ = from.maxZ + vz;
+      list[i] = box;
+    }
+    return list;
+  }
+
+  /** The boxes and the list a voxel raycast reads each voxel's boxes from. */
+  private raycastBoxes: AABB[] = [];
+  private raycastList: AABB[] = [];
 
   /**
    * World-space height the server's bodies find the voxel at `vx, vy, vz`
@@ -4566,10 +5019,13 @@ export class World<T = any> extends Scene implements NetIntercept {
     vz: number,
     dynamicPatterns: BlockDynamicPattern[],
   ): { aabb: AABB; worldSpace: boolean }[] => {
+    // A part guarded on a stage the voxel is not at cannot match, so it is
+    // passed over without reading its rule (a wire carries one per stage).
+    const stage = this.getVoxelStageAt(vx, vy, vz);
     for (const dynamicPattern of dynamicPatterns) {
       const aabbsWithFlags: { aabb: AABB; worldSpace: boolean }[] = [];
 
-      for (const part of dynamicPattern.parts) {
+      for (const part of BlockUtils.partsAtStage(dynamicPattern, stage)) {
         const patternsMatched = BlockUtils.evaluateBlockRule(
           part.rule,
           [vx, vy, vz],
@@ -4618,8 +5074,10 @@ export class World<T = any> extends Scene implements NetIntercept {
     dynamicPatterns: BlockDynamicPattern[],
     defaultPassable: boolean,
   ): boolean => {
+    const stage = this.getVoxelStageAt(vx, vy, vz);
     for (const dynamicPattern of dynamicPatterns) {
-      for (const part of dynamicPattern.parts) {
+      for (const part of BlockUtils.partsAtStage(dynamicPattern, stage)) {
+        if (typeof part.isPassable !== "boolean") continue;
         const patternsMatched = BlockUtils.evaluateBlockRule(
           part.rule,
           [vx, vy, vz],
@@ -4730,19 +5188,6 @@ export class World<T = any> extends Scene implements NetIntercept {
   };
 
   /**
-   * This sends a list of block updates to the server and updates across the network. Block updates are queued to
-   * {@link World.chunks | World.chunks.toUpdate} and scaffolded to the server {@link WorldClientOptions | WorldClientOptions.maxUpdatesPerUpdate} times
-   * per tick. Keep in mind that for rotation and y-rotation, the value should be one of the following:
-   *
-   * - Rotation: {@link PX_ROTATION} | {@link NX_ROTATION} | {@link PY_ROTATION} | {@link NY_ROTATION} | {@link PZ_ROTATION} | {@link NZ_ROTATION}
-   * - Y-rotation: 0 to {@link Y_ROT_SEGMENTS} - 1.
-   *
-   * This ignores blocks that are not defined, and also ignores rotations for blocks that are not {@link Block | Block.rotatable} (Same for if
-   * block is not {@link Block | Block.yRotatable}).
-   *
-   * @param updates A list of updates to send to the server.
-   */
-  /**
    * Expand a batch of updates so every coupled unit it touches changes
    * whole — the mirror of the server's update intake, run on every batch
    * `updateVoxels` receives. Exposed so a caller can learn the outcome of a
@@ -4788,6 +5233,26 @@ export class World<T = any> extends Scene implements NetIntercept {
     return { isWaterlogged: true, waterlogLevel: level };
   }
 
+  /**
+   * This sends a list of block updates to the server and updates across the network. Block updates are queued to
+   * {@link World.chunks | World.chunks.toUpdate} and scaffolded to the server {@link WorldClientOptions | WorldClientOptions.maxUpdatesPerUpdate} times
+   * per tick. Keep in mind that for rotation and y-rotation, the value should be one of the following:
+   *
+   * - Rotation: {@link PX_ROTATION} | {@link NX_ROTATION} | {@link PY_ROTATION} | {@link NY_ROTATION} | {@link PZ_ROTATION} | {@link NZ_ROTATION}
+   * - Y-rotation: 0 to {@link Y_ROT_SEGMENTS} - 1.
+   *
+   * This ignores blocks that are not defined, and also ignores rotations for blocks that are not {@link Block | Block.rotatable} (Same for if
+   * block is not {@link Block | Block.yRotatable}).
+   *
+   * A batch written here remeshes on the urgent lane, ahead of everything
+   * the server streams in, because it is the player's own edit. That holds
+   * for `"server"` too, which only keeps the batch off the wire: the way to
+   * show at once an edit that a method of the game's own commits.
+   *
+   * @param updates A list of updates to send to the server.
+   * @param source `"client"` (the default) sends the updates to the server;
+   * `"server"` writes them here only.
+   */
   updateVoxels = (
     updates: BlockUpdate[],
     source: "client" | "server" = "client",
@@ -4865,8 +5330,15 @@ export class World<T = any> extends Scene implements NetIntercept {
       return;
     }
 
+    // Whatever `source` says about sending, a batch written here is this
+    // client's own doing and remeshes on the urgent lane: a click whose
+    // result is predicted (server-sourced, committed by a method) has to
+    // show as fast as one that is sent as it is. A bulk batch stays on the
+    // regular lane, where it cannot take every urgent worker.
+    const isOwnEdit =
+      voxelUpdates.length <= this.options.maxOptimisticClientUpdates;
     this.blockUpdatesQueue.push(
-      ...voxelUpdates.map((update) => ({ source, update })),
+      ...voxelUpdates.map((update) => ({ source, update, isOwnEdit })),
     );
 
     this.processClientUpdates();
@@ -4975,8 +5447,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     const blockUpdates = this.convertServerUpdates(updates);
     if (blockUpdates.length === 0) return;
 
-    const backlogAhead =
-      this.blockUpdatesQueue.length > 0 || this.isTrackingChunks;
+    const backlogAhead = this.queuedBlockUpdates > 0 || this.isTrackingChunks;
     if (
       backlogAhead ||
       blockUpdates.length > this.options.maxImmediateServerUpdates
@@ -4992,7 +5463,7 @@ export class World<T = any> extends Scene implements NetIntercept {
   private applyServerUpdatesImmediately(blockUpdates: BlockUpdateWithSource[]) {
     this.isTrackingChunks = true;
 
-    const remaining = this.processLightUpdates(blockUpdates);
+    const applied = this.processLightUpdates(blockUpdates);
 
     this.flushAccumulatedLightOps();
     this.isTrackingChunks = false;
@@ -5004,12 +5475,14 @@ export class World<T = any> extends Scene implements NetIntercept {
     // remeshes again with corrected lighting via applyBatchResults.
     this.processDirtyChunks();
 
-    if (remaining.length > 0) {
+    if (applied < blockUpdates.length) {
       // The budget ran out mid-batch. Nothing is queued (that is how this
       // path was reached), so the tail lands at the head of the queue and
       // continues next frame in order — deferred, because this frame has
       // already spent its slice.
-      this.blockUpdatesQueue.push(...remaining);
+      for (let i = applied; i < blockUpdates.length; i++) {
+        this.blockUpdatesQueue.push(blockUpdates[i]);
+      }
       this.processClientUpdates(true);
     }
   }
@@ -5115,7 +5588,7 @@ export class World<T = any> extends Scene implements NetIntercept {
         positions: number[];
         uvs: number[];
         indices: number[];
-        material: MeshStandardMaterial | MeshBasicMaterial;
+        material: MeshStandardNodeMaterial | MeshBasicNodeMaterial;
         faces: Block["faces"];
       }
     >();
@@ -5141,16 +5614,17 @@ export class World<T = any> extends Scene implements NetIntercept {
 
         const mat =
           material === "basic"
-            ? new MeshBasicMaterial(matOptions)
-            : new MeshStandardMaterial(matOptions);
+            ? new MeshBasicNodeMaterial(matOptions)
+            : new MeshStandardNodeMaterial(matOptions);
 
         // An own-texture face may animate lazily off its face material's
-        // draws; a display copy of the block on screen counts as one.
+        // draws; a display copy of the block on screen counts as one, and
+        // takes up the face's art once it is painted over its placeholder.
         if (
           chunkMat &&
           (block.independentFaces.has(name) || block.isolatedFaces.has(name))
         ) {
-          forwardDraws(mat, chunkMat);
+          forwardDraws(mat, chunkMat, { followMap: true });
         }
 
         geometry = {
@@ -5204,7 +5678,7 @@ export class World<T = any> extends Scene implements NetIntercept {
         );
         geometry.setAttribute("uv", new Float32BufferAttribute(uvs, 2));
         geometry.setIndex(indices);
-        computeFlatNormals(geometry);
+        computeFlatNormals(geometry, positions);
         geometry.computeBoundingSphere();
         singlePassWhenOneFacing(
           material,
@@ -5249,7 +5723,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       hole: Math.max(material.alphaTest, 1 / 255),
       solid: split.cuts.solid,
     };
-    const map = (material as MeshBasicMaterial).map;
+    const map = (material as MeshBasicNodeMaterial).map;
     const atlas = this.chunkRenderer.materials.get(SHARED_OPAQUE_MATERIAL_KEY)
       ?.map as AtlasTexture | undefined;
     const classes: TexelClasses = { solid: false, translucent: false };
@@ -5275,10 +5749,23 @@ export class World<T = any> extends Scene implements NetIntercept {
   /**
    * Register a sway profile for a cutout block instead of compiling it a
    * bespoke material: the block stays in its shared cutout bucket and its
-   * quads carry the profile's index into the table
-   * {@link createSwayTableShader} reads. Parameter defaults mirror
-   * {@link createSwayShader}; `isCrossShaded` selects the flattened
-   * cross-quad shading the dedicated cross materials used to bake in.
+   * quads carry the profile's index into {@link swayProfileTable}.
+   * Parameter defaults mirror `customShaders.sway`; `isCrossShaded` selects
+   * the flattened cross-quad shading (fixed sun incidence, no face shade).
+   *
+   * A rooted plant bends from its root, and a plant set into a block lower
+   * than its cell (a sunk garden bed) is rooted below its cell's floor: at
+   * the floor of its hitbox, the rule the mesher steps a stack's vertices
+   * by (`stack_root_y`). The profile carries that offset, so the two agree
+   * for any block. Such a plant needs a stack group to bend; without one
+   * it holds still.
+   *
+   * A block that stands alone in its cell (a crossed plant, a crop) sways
+   * as one thing: every vertex of it at one height takes the same push, so
+   * its sheets lean together. A block with a face on its cell's side (a
+   * leaf cube) tiles with its neighbours and moves vertex by vertex, which
+   * keeps the seams between them closed (`swaysAsOne`, vertex-layout.ts).
+   * The same holds for a fixed sway set with {@link customizeMaterial}.
    */
   setBlockSway = (
     idOrName: number | string,
@@ -5303,6 +5790,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       isCrossShaded: false,
       ...options,
     };
+    const rootY = swayRootY(block.aabbs);
 
     const signature = [
       speed,
@@ -5311,6 +5799,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       rooted ? 1 : 0,
       yScale,
       isCrossShaded ? 1 : 0,
+      rootY,
     ].join(",");
 
     let index = this.swayProfileIndexBySignature.get(signature);
@@ -5320,47 +5809,35 @@ export class World<T = any> extends Scene implements NetIntercept {
           `Sway profile table is full (capacity ${this.options.swayProfileCapacity}); raise WorldClientOptions.swayProfileCapacity.`,
         );
       }
+      if (this.swayProfileCount > SWAY_PROFILE_MASK) {
+        throw new Error(
+          `A vertex's sway lane holds profiles up to ${SWAY_PROFILE_MASK}; this would be profile ${this.swayProfileCount}.`,
+        );
+      }
       index = this.swayProfileCount++;
-      const table = this.swayProfileTable.value as Float32Array;
-      table.set(
-        [
-          speed,
-          amplitude,
-          scale,
-          yScale,
-          rooted ? 1 : 0,
-          isCrossShaded ? 1 : 0,
-          0,
-          0,
-        ],
-        index * 8,
-      );
+      const table = this.swayProfileTable.value;
+      table[index * 2].set(speed, amplitude, scale, yScale);
+      table[index * 2 + 1].set(rooted ? 1 : 0, isCrossShaded ? 1 : 0, rootY, 0);
       this.swayProfileIndexBySignature.set(signature, index);
     }
 
     this.swayProfileIndexByVoxel.set(block.id, index);
   };
 
-  customizeMaterialShaders = (
+  /**
+   * Give a block (or one of its faces) a shading of its own: a fixed sway
+   * baked into its program (`customShaders.sway`), a different kind (a
+   * fluid drawn as a see-through surface), or hooks that remap its texture
+   * or replace its lit colour (`ChunkShadingHooks`). The block leaves any
+   * shared bucket for its own material; meshes keep that material and pick
+   * the new program up on their next draw.
+   */
+  customizeMaterial = (
     idOrName: number | string,
     faceName: string | null = null,
-    data: {
-      vertexShader: string;
-      fragmentShader: string;
-      uniforms?: { [key: string]: Uniform };
-    } = {
-      vertexShader: SHADER_LIGHTING_CHUNK_SHADERS.vertex,
-      fragmentShader: SHADER_LIGHTING_CHUNK_SHADERS.fragment,
-      uniforms: {},
-    },
+    customization: Partial<ChunkMaterialOptions> = {},
   ) => {
-    this.checkIsRegistryLoaded("customize material shaders");
-
-    const {
-      vertexShader = SHADER_LIGHTING_CHUNK_SHADERS.vertex,
-      fragmentShader = SHADER_LIGHTING_CHUNK_SHADERS.fragment,
-      uniforms = {},
-    } = data;
+    this.checkIsRegistryLoaded("customize material");
 
     // Opting out has to precede the material lookup: the bucket resolution
     // reads this set, and a block-level customization on a shared-bucket
@@ -5386,7 +5863,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     if (sharedFaceError) throw sharedFaceError;
 
     // Shared solid shapes retain a per-id alias until a caller customizes
-    // one. Detach at that boundary so a bespoke shader cannot mutate the
+    // one. Detach at that boundary so a bespoke shading cannot change the
     // atlas material used by every ordinary terrain section.
     if (
       faceName === null &&
@@ -5396,13 +5873,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       this.chunkRenderer.materials.set(`${this.getBlockOf(idOrName).id}`, mat);
     }
 
-    mat.vertexShader = vertexShader;
-    mat.fragmentShader = fragmentShader;
-    mat.uniforms = {
-      ...mat.uniforms,
-      ...uniforms,
-    };
-    mat.needsUpdate = true;
+    mat.setVariant(customization);
     this.replanSeeThroughTexels(mat);
 
     return mat;
@@ -5535,9 +6006,8 @@ export class World<T = any> extends Scene implements NetIntercept {
   private requantizePreloadedMaterials(positionUnits: number) {
     if (positionUnits === this.chunkPositionUnits) return;
     for (const material of this.chunkRenderer.materials.values()) {
-      if (material.defines?.POSITION_UNITS_PER_BLOCK === undefined) continue;
-      applyQuantizedPositionDefine(material, this.chunkPositionUnits);
-      material.needsUpdate = true;
+      if (material.userData.isQuantized !== true) continue;
+      material.positionUnits = this.chunkPositionUnits;
     }
   }
 
@@ -5726,8 +6196,10 @@ export class World<T = any> extends Scene implements NetIntercept {
       return;
     }
 
-    this.timer.update();
-    const delta = this.timer.getDelta();
+    // Stepped by the frame's own time, so a callback that began late
+    // still moves the world one refresh's worth.
+    this.timer.update(frameNow());
+    const delta = frameStep(this.timer.getDelta());
     this.lastFrameMs = delta * 1000;
 
     const center = ChunkUtils.mapVoxelToChunk(
@@ -5784,6 +6256,8 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     const startUpdateUniforms = performance.now();
     this.updateUniforms(delta);
+    // The flames' flicker at the clock just set, once a light.
+    this.localLights.updateFlicker(this.chunkRenderer.uniforms.time.value);
     const updateUniformsDuration = performance.now() - startUpdateUniforms;
 
     const startUpdateSkyAndClouds = performance.now();
@@ -5791,11 +6265,11 @@ export class World<T = any> extends Scene implements NetIntercept {
     const updateSkyAndCloudsDuration =
       performance.now() - startUpdateSkyAndClouds;
 
-    // The mask and the far layer are laid out in blocks; a host that scales
-    // or moves the world needs its fragments taken back into them.
-    this.chunkRenderer.uniforms.farBlockFromWorld.value
-      .copy(this.matrixWorld)
-      .invert();
+    // The cover mask and the far layer are laid out in blocks; a host that
+    // scales or moves the world needs its fragments taken back into them.
+    const chunkUniforms = this.chunkRenderer.uniforms;
+    chunkUniforms.farWorldFromBlock.value.copy(this.matrixWorld);
+    chunkUniforms.farBlockFromWorld.value.copy(this.matrixWorld).invert();
     this.updateFarTerrain(position);
 
     const startEmitServerUpdates = performance.now();
@@ -6380,24 +6854,6 @@ export class World<T = any> extends Scene implements NetIntercept {
   }
 
   /**
-   * GPU context restored: every chunk atlas already mirrors its animated
-   * patches onto its own backing canvas as they draw (`AtlasTexture.
-   * commitAnimationPatch`), so re-uploading it is just `needsUpdate = true`
-   * on the texture three.js already holds — nothing to rebuild from
-   * scratch. Local lights pack their own GPU-resident grids and shadow
-   * atlas outside three's texture pipeline, so they get their own hook.
-   * Wire this to the canvas's `webglcontextrestored` event (after calling
-   * `preventDefault()` in a `webglcontextlost` listener — without it the
-   * browser never attempts to restore the context at all).
-   */
-  onContextRestored(): void {
-    this.forEachUniqueAtlasMap((map) => {
-      map.needsUpdate = true;
-    });
-    this.localLights.onContextRestored();
-  }
-
-  /**
    * Flips how every chunk atlas samples at glancing angles, live: no world
    * rebuild, no chunk remesh, just the texture's filter/mip state (see
    * `AtlasTexture.applyFiltering`, `WorldOptions.blockTextureFiltering`).
@@ -6888,42 +7344,19 @@ export class World<T = any> extends Scene implements NetIntercept {
     oldValue: number,
     newValue: number,
     source: "client" | "server",
+    chunk: Chunk | null,
   ) {
+    // One event for every listener: a mass edit fires this tens of
+    // thousands of times a second. A listener may keep the event's voxel;
+    // none may change it.
+    const voxel: Coords3 = [vx, vy, vz];
     // Raw values, not extracted ids: an in-place rotation (same id, new
     // rotation bits) must re-anchor the block's light and refresh cached
     // shadow maps.
-    this.localLights.handleBlockUpdate({
-      voxel: [vx, vy, vz],
-      oldValue,
-      newValue,
-      chunk: this.getChunkByPosition(vx, vy, vz) ?? null,
-    });
-    this.blockUpdateListeners.forEach((listener) =>
-      listener({
-        voxel: [vx, vy, vz],
-        oldValue,
-        newValue,
-        source,
-      }),
-    );
-  }
-
-  private attemptBlockCache(
-    vx: number,
-    vy: number,
-    vz: number,
-    newVal: number,
-    source: "client" | "server",
-  ) {
-    const chunk = this.getChunkByPosition(vx, vy, vz);
-    if (!chunk) return;
-
-    const oldVal = chunk.getRawValue(vx, vy, vz);
-
-    if (oldVal !== newVal) {
-      this.recordVoxelHistory(vx, vy, vz, oldVal);
-      this.triggerBlockUpdateListeners(vx, vy, vz, oldVal, newVal, source);
-    }
+    this.localLights.handleBlockUpdate({ voxel, oldValue, newValue, chunk });
+    if (this.blockUpdateListeners.size === 0) return;
+    const event = { voxel, oldValue, newValue, source };
+    for (const listener of this.blockUpdateListeners) listener(event);
   }
 
   /**
@@ -6964,6 +7397,21 @@ export class World<T = any> extends Scene implements NetIntercept {
    * drawn, or (with `null`) drop it. It lights and hazes from the same
    * uniforms as the meshed deck and grows from the same seed.
    */
+  /**
+   * The world's atmosphere as every fogged surface reads it: the chunk
+   * uniforms' sky fog, glow and camera water, with the beam's share.
+   */
+  public get atmosphere(): SkyFogInputs {
+    return this.skyFogInputsOf(this.chunkRenderer.uniforms);
+  }
+
+  private skyFogInputsOf(chunk: ChunkUniforms): ChunkUniforms & SkyFogInputs {
+    return {
+      ...chunk,
+      directSunlight: this.chunkRenderer.shaderLightingUniforms.directSunlight,
+    };
+  }
+
   public setVolumetricClouds(options: Partial<VolumetricCloudsOptions> | null) {
     if (!options) {
       if (this.volumetricClouds) {
@@ -6982,7 +7430,7 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     this.volumetricClouds = new VolumetricClouds(
       { ...options, seed },
-      this.clouds.material.uniforms,
+      this.clouds.shared,
     );
     this.volumetricClouds.setHidden(this.cloudsHiddenUnderwater);
     this.add(this.volumetricClouds);
@@ -7026,7 +7474,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     // assigned from the sunlight directly: assigning drives lightness to a flat
     // 1.0 at midday, which forces every cloud to pure white whatever colour it
     // was given and saturates its shading away.
-    const cloudColor = this.clouds.material.uniforms.uCloudColor.value;
+    const cloudColor = this.clouds.uniforms.cloudColor.value;
     const cloudBase = this.clouds.baseColorHSL;
     cloudColor.setHSL(
       cloudBase.h,
@@ -7082,6 +7530,13 @@ export class World<T = any> extends Scene implements NetIntercept {
 
   updateShaderLighting(camera: Camera, position: Vector3) {
     const { timePerDay } = this.options;
+    const perspective = camera as PerspectiveCamera;
+    if (perspective.isPerspectiveCamera) {
+      this.chunkRenderer.uniforms.waterDepthClip.value.set(
+        perspective.near,
+        perspective.far,
+      );
+    }
     const timeRatio = this.time / timePerDay;
     const sunAngle = timeRatio * Math.PI * 2 - Math.PI / 2;
 
@@ -7238,7 +7693,21 @@ export class World<T = any> extends Scene implements NetIntercept {
 
       this.chunkRenderer.shaderLightingUniforms.shadowStrength.value =
         shadowStrength;
+      this.chunkRenderer.shaderLightingUniforms.shadowDepthPerBlock.value =
+        shadowDepthPerBlock(
+          csmUniforms.uShadowMatrices[0],
+          this.chunkRenderer.shaderLightingUniforms.sunDirection.value,
+          this.csmRenderer.cascadeCoordinateSystem === WebGLCoordinateSystem
+            ? 0.5
+            : 1,
+        );
     }
+
+    // Every in-world entity material reads the one shared copy.
+    updateEntityShadowUniforms(
+      sharedEntityShadowUniforms,
+      this.chunkRenderer.shaderLightingUniforms,
+    );
   }
 
   /**
@@ -7398,6 +7867,22 @@ export class World<T = any> extends Scene implements NetIntercept {
     return false;
   }
 
+  /**
+   * The regional water look at a column: the colour water takes on there
+   * and how far it has turned from the world's plain water (a muddy pool, a
+   * swamp), blended between the chunk's corners exactly as the surface is
+   * drawn. `null` is plain water; `undefined` means the chunk has not
+   * arrived, so nothing is known yet.
+   */
+  getWaterLookAt(x: number, z: number): WaterLook | null | undefined {
+    const size = this.options.chunkSize;
+    const cx = Math.floor(x / size);
+    const cz = Math.floor(z / size);
+    const chunk = this.getChunkByCoords(cx, cz);
+    if (!chunk) return undefined;
+    return waterLookInChunk(chunk.waterTints, x / size - cx, z / size - cz);
+  }
+
   updateWaterOptics(cameraPosition: Vector3, deltaSeconds: number) {
     if (!this.isInitialized) return;
 
@@ -7415,6 +7900,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       column,
       sunStrength: this.chunkRenderer.uniforms.sunlightIntensity.value,
       deltaSeconds,
+      look: this.getWaterLookAt(cameraPosition.x, cameraPosition.z),
     });
 
     const { uniforms } = this.chunkRenderer;
@@ -7459,12 +7945,31 @@ export class World<T = any> extends Scene implements NetIntercept {
     }
   }
 
+  /**
+   * Throws away every cached shadow map, the sun's cascades and the local
+   * lights' faces alike, so the next shadow pass draws them all again: for a
+   * caller whose earlier passes left casters out on purpose.
+   */
+  invalidateShadowMaps() {
+    this.csmRenderer?.markAllCascadesDirty();
+    this.localLights.shadows.invalidateAll("incompleteDraw");
+  }
+
   renderShadowMaps(
-    renderer: WebGLRenderer,
+    renderer: Renderer,
     entities?: Object3D[],
     instancePools?: Group[],
+    options: {
+      /**
+       * Draw the cascades even while the sun's shadows are faded or its
+       * light swings fast, both of which skip them in play. For frames drawn
+       * to link programs ahead of play (see `CSMRenderer.forceRender`).
+       */
+      force?: boolean;
+    } = {},
   ) {
     if (!this.csmRenderer) return;
+    if (options.force) this.csmRenderer.forceRender();
 
     // Live world bounds per pool, folded once and shared by both shadow
     // consumers so each can skip pools with no caster anywhere near its
@@ -7488,10 +7993,6 @@ export class World<T = any> extends Scene implements NetIntercept {
     // for both depth consumers at once, so a torch's atlas and the sun's
     // cascades can never disagree about them.
     this.csmRenderer.hideNonCasters(this);
-    // Torch faces borrow their casters exactly when the cascades do, so one
-    // A/B switch covers every depth pass.
-    this.localLights.shadows.isBorrowingCasters =
-      this.csmRenderer.singleCasterPass;
     try {
       this.csmRenderer.render(
         renderer,
@@ -7536,6 +8037,12 @@ export class World<T = any> extends Scene implements NetIntercept {
         shadowMatrix2,
       );
     }
+    // The entities' copy too, or bodies flash across the cascade band.
+    const lighting = this.chunkRenderer.shaderLightingUniforms;
+    const entity = sharedEntityShadowUniforms;
+    entity.uShadowMatrix0.value.copy(lighting.shadowMatrix0.value);
+    entity.uShadowMatrix1.value.copy(lighting.shadowMatrix1.value);
+    entity.uShadowMatrix2.value.copy(lighting.shadowMatrix2.value);
   }
 
   /** Scratch for {@link foldPoolCasterBounds}; grown once per pool index. */
@@ -7616,7 +8123,10 @@ export class World<T = any> extends Scene implements NetIntercept {
   ): BufferGeometry {
     const isQuantized = geo.positions instanceof Uint16Array;
     const geometry = new BufferGeometry();
-    geometry.setAttribute("position", new BufferAttribute(geo.positions, 3));
+    geometry.setAttribute(
+      "position",
+      this.chunkPositionAttribute(geo.positions, geo.voxel),
+    );
     geometry.setAttribute("uv", new BufferAttribute(geo.uvs, 2, isQuantized));
     geometry.setAttribute("light", new BufferAttribute(geo.lights, 1));
     // Server meshes arrive without the twist (it never crosses the wire);
@@ -7628,7 +8138,8 @@ export class World<T = any> extends Scene implements NetIntercept {
         4,
       ),
     );
-    const biomeTints = this.getChunkByCoords(cx, cz)?.biomeTints;
+    const tintChunk = this.getChunkByCoords(cx, cz);
+    const biomeTints = tintChunk?.biomeTints;
     if (biomeTints) {
       geometry.setAttribute(
         "biomeTint",
@@ -7639,35 +8150,89 @@ export class World<T = any> extends Scene implements NetIntercept {
           this.options.chunkSize,
           isQuantized ? this.chunkPositionUnits : 1,
           isQuantized ? POSITION_BLOCK_BIAS : 0,
+          tintChunk?.waterTints,
         ),
       );
     }
     geometry.setIndex(new BufferAttribute(geo.indices, 1));
     if (geo.normals && geo.normals.length > 0) {
+      // Byte normals four-wide, so no upload has to pad them (vertex-layout).
       geometry.setAttribute(
         "normal",
-        new BufferAttribute(geo.normals, 3, isQuantized),
+        isQuantized
+          ? new BufferAttribute(
+              padByteVectors(geo.normals as Int8Array),
+              BYTE_VECTOR_STRIDE,
+              true,
+            )
+          : new BufferAttribute(geo.normals, 3),
       );
     } else {
-      computeFlatNormals(geometry);
-    }
-
-    // Shared-cutout geometry carries its sway profile per vertex so one
-    // material serves every species. Applied to all of a qualifying block's
-    // geometries — independent-face buckets included — so any bucket the
-    // block's geometry lands in has a uniform attribute set for merging.
-    if (
-      !this.customMaterialBlockIds.has(geo.voxel) &&
-      sharedCutoutMaterialKeyFor(this.getBlockById(geo.voxel))
-    ) {
-      const profiles = new Uint8Array(geo.positions.length / 3).fill(
-        this.swayProfileIndexByVoxel.get(geo.voxel) ?? 0,
-      );
-      geometry.setAttribute("swayProfile", new BufferAttribute(profiles, 1));
+      computeFlatNormals(geometry, geo.positions);
     }
 
     return geometry;
   }
+
+  /**
+   * A chunk geometry's position attribute: quantized positions four-wide,
+   * the fourth lane the vertex's sway profile (vertex-layout.ts), float
+   * positions as they are. Shared-cutout geometry carries its sway profile
+   * per vertex so one material serves every species; every geometry of a
+   * qualifying block carries it, so any bucket it lands in merges.
+   */
+  private chunkPositionAttribute(
+    positions: Float32Array | Uint16Array,
+    voxel: number,
+  ): BufferAttribute {
+    if (!(positions instanceof Uint16Array)) {
+      return new BufferAttribute(positions, 3);
+    }
+    const profile =
+      !this.customMaterialBlockIds.has(voxel) &&
+      sharedCutoutMaterialKeyFor(this.getBlockById(voxel))
+        ? this.swayProfileIndexByVoxel.get(voxel) ?? 0
+        : 0;
+    return new BufferAttribute(
+      packQuantizedPositions(
+        positions,
+        profile,
+        undefined,
+        this.isSwayAnchored(voxel) ? this.chunkPositionUnits : 0,
+      ),
+      POSITION_STRIDE,
+    );
+  }
+
+  /**
+   * Whether a block's quads carry a sway anchor: it may sway (a profile
+   * that moves, or a material of its own, which may carry a fixed sway or a
+   * game's displacement) and it sways as one thing (`swaysAsOne`), every
+   * look it has. A block that holds still is left out: the anchor costs a
+   * pass over its quads.
+   */
+  private isSwayAnchored = (voxel: number): boolean => {
+    // A material of its own never reads the table, whatever profile the
+    // block was also given.
+    if (!this.customMaterialBlockIds.has(voxel)) {
+      const profile = this.swayProfileIndexByVoxel.get(voxel);
+      if (
+        profile === undefined ||
+        this.swayProfileTable.value[profile * 2].y === 0
+      ) {
+        return false;
+      }
+    }
+    let asOne = this.swaysAsOneByVoxel.get(voxel);
+    if (asOne === undefined) {
+      const block = this.getBlockById(voxel);
+      asOne =
+        swaysAsOne(block.faces) &&
+        (!block.stageFaces || swaysAsOne(block.stageFaces.faces));
+      this.swaysAsOneByVoxel.set(voxel, asOne);
+    }
+    return asOne;
+  };
 
   private placeChunkMesh(mesh: Mesh, cx: number, cz: number, level: number) {
     const { maxHeight, subChunks, chunkSize } = this.options;
@@ -7720,8 +8285,7 @@ export class World<T = any> extends Scene implements NetIntercept {
         const mesh = oldMeshes[i];
         if (mesh) {
           this.csmRenderer?.removeSkipShadowObject(mesh);
-          mesh.geometry.dispose();
-          chunk.group.remove(mesh);
+          releaseChunkMesh(mesh);
         }
       }
     }
@@ -7756,7 +8320,12 @@ export class World<T = any> extends Scene implements NetIntercept {
         if (list) list.push(geo);
         else arenaGeometries.set(bucket, [geo]);
       }
-      for (const bucket of ARENA_BUCKETS) {
+      // The shared buckets, the blocks' own buckets this section lands in,
+      // and any it held before (cleared when it no longer has their faces).
+      const buckets = new Set<string>(ARENA_BUCKETS);
+      for (const bucket of arenaGeometries.keys()) buckets.add(bucket);
+      for (const bucket of this.arenaSets.keys()) buckets.add(bucket);
+      for (const bucket of buckets) {
         this.applyArenaSectionGeometry(
           bucket,
           chunk,
@@ -7780,7 +8349,7 @@ export class World<T = any> extends Scene implements NetIntercept {
         string,
         {
           geo: MeshProtocol["geometries"][number];
-          material: CustomChunkShaderMaterial;
+          material: ChunkMaterial;
           voxel: number;
         }[]
       >();
@@ -8021,8 +8590,72 @@ export class World<T = any> extends Scene implements NetIntercept {
       geo.faceName,
       geo.at && geo.at.length ? geo.at : undefined,
     );
-    return batched.includes(bucket) ? bucket : null;
+    if (batched.includes(bucket)) return bucket;
+    if (!this.isBlockGpuBucket(bucket, geo.voxel)) return null;
+    // Water against a window keeps its own mesh: the exit pass finds the
+    // panes' sections by it.
+    if (this.fluidBuckets.has(bucket) && lightsHoldPaneFaces(geo.lights)) {
+      return null;
+    }
+    return bucket;
   }
+
+  private readonly blockGpuBuckets = new Map<
+    string,
+    { generation: number; isBatched: boolean }
+  >();
+
+  /**
+   * Whether a see-through block's own bucket draws from the GPU
+   * (`gpu-terrain-bucket.ts`): a block-wide material (not a face's or a
+   * voxel's), not a fluid unless the blended layers accumulate, and split
+   * into a depth draw and a blended one only when they do. One draw a pass
+   * (two for a split) for every section of the block, however sparse.
+   */
+  private isBlockGpuBucket(bucket: string, voxel: number) {
+    const cached = this.blockGpuBuckets.get(bucket);
+    if (cached?.generation === this.blockTextureGeneration) {
+      return cached.isBatched;
+    }
+    let isBatched = false;
+    const block = this.getBlockByIdSafe(voxel);
+    const base = this.chunkRenderer.materials.get(bucket);
+    if (
+      block &&
+      base &&
+      base.transparent &&
+      // A fluid's bucket needs the blended layers' accumulation (it draws
+      // there, refracting the scene the accumulation hands it).
+      (!block.isFluid || this.orderIndependent !== null) &&
+      bucket === makeChunkMaterialKey(this, voxel)
+    ) {
+      // A split (solid texels with depth, translucent ones blended) draws
+      // its second layer from the bucket's own list while the blended
+      // layers accumulate; sorted transparency has no split to give it.
+      const classes = this.seeThroughTexelClassesOf(bucket, base);
+      isBatched =
+        this.orderIndependent !== null ||
+        texelPlanOf(base, classes, canCutSolidTexels(base)) !== "split";
+    }
+    if (isBatched && block?.isPlant) this.plantBuckets.add(bucket);
+    if (isBatched && block?.isFluid) this.fluidBuckets.add(bucket);
+    this.blockGpuBuckets.set(bucket, {
+      generation: this.blockTextureGeneration,
+      isBatched,
+    });
+    return isBatched;
+  }
+
+  /** The GPU buckets of fluids (`registerArenaRegionMesh` gives them the water's passes). */
+  private readonly fluidBuckets = new Set<string>();
+
+  /**
+   * The buckets whose sections are plants: hidden past the plant detail
+   * distance like the shared plant bucket's.
+   */
+  private readonly plantBuckets = new Set<string>([
+    SHARED_CUTOUT_PLANT_MATERIAL_KEY,
+  ]);
 
   private batchedBuckets: {
     generation: number;
@@ -8034,6 +8667,9 @@ export class World<T = any> extends Scene implements NetIntercept {
    * whose textures split into a depth draw and a blended draw (translucent
    * texels beside solid ones). A batch gives one draw from its buffers, so
    * such a bucket's sections stay meshes until its textures change back.
+   * A block's own see-through bucket (sea grass, lichen) is not batched:
+   * measured in a large world, its sections are so sparse that a page per
+   * region drew nearly as often as the section meshes it replaced.
    */
   private batchedArenaBuckets(): readonly string[] {
     if (!this.seeThroughTexels) return ARENA_BUCKETS;
@@ -8119,12 +8755,14 @@ export class World<T = any> extends Scene implements NetIntercept {
       sharedCutoutMaterialKeyFor(this.getBlockById(voxel)) !== null;
     return {
       biomeCorners: this.getChunkByCoords(cx, cz)?.biomeTints,
+      waterCorners: this.getChunkByCoords(cx, cz)?.waterTints,
       chunkSize: this.options.chunkSize,
       positionUnits: this.chunkPositionUnits,
       positionBias: POSITION_BLOCK_BIAS,
       swayProfileOf: isSwaying
         ? (id: number) => this.swayProfileIndexByVoxel.get(id) ?? 0
         : undefined,
+      isSwayAnchored: this.isSwayAnchored,
     };
   }
 
@@ -8216,10 +8854,9 @@ export class World<T = any> extends Scene implements NetIntercept {
     };
     mesh.userData.chunkReveal = next;
 
-    const revealUniformOf = (material: Material) =>
-      (material as ShaderMaterial).uniforms?.uChunkReveal as
-        | { value: number }
-        | undefined;
+    // A depth or override material has no reveal; leave it be.
+    const revealOf = (material: Material) =>
+      isChunkMaterial(material) ? material : null;
 
     mesh.onBeforeRender = function (
       renderer,
@@ -8238,11 +8875,8 @@ export class World<T = any> extends Scene implements NetIntercept {
         material,
         group,
       );
-      // A depth or override material has no reveal uniform; leave it be.
-      const uniform = revealUniformOf(material);
-      if (!uniform) return;
-      uniform.value = next.reveal;
-      (material as ShaderMaterial).uniformsNeedUpdate = true;
+      const chunk = revealOf(material);
+      if (chunk) chunk.chunkReveal = next.reveal;
     };
     mesh.onAfterRender = function (
       renderer,
@@ -8252,11 +8886,8 @@ export class World<T = any> extends Scene implements NetIntercept {
       material,
       group,
     ) {
-      const uniform = revealUniformOf(material);
-      if (uniform && uniform.value !== 1) {
-        uniform.value = 1;
-        (material as ShaderMaterial).uniformsNeedUpdate = true;
-      }
+      const chunk = revealOf(material);
+      if (chunk) chunk.chunkReveal = 1;
       next.onAfterRender.call(
         this,
         renderer,
@@ -8278,6 +8909,12 @@ export class World<T = any> extends Scene implements NetIntercept {
       throw new Error(
         "Region arenas requested while WorldClientOptions.regionArenas is null.",
       );
+    }
+
+    if (GPU_TERRAIN_BUCKETS.has(bucket) || !ARENA_BUCKETS.includes(bucket)) {
+      const arenas = this.makeGpuTerrain(bucket);
+      this.arenaSets.set(bucket, arenas);
+      return arenas;
     }
 
     const { subChunks } = this.options;
@@ -8307,18 +8944,123 @@ export class World<T = any> extends Scene implements NetIntercept {
    * order, and its texel plan when blended layers accumulate), and a
    * bucket that casts no shadow kept out of the shadow passes.
    */
+  /**
+   * A bucket drawn from the GPU (`gpu-terrain-bucket.ts`): its sections in
+   * one buffer, culled and packed per pass by a compute pass, one indirect
+   * draw. Its material is a fork of the bucket's (its own graph) that takes
+   * the base's values before each pass, as the arena pages sharing the base
+   * would.
+   */
+  private makeGpuTerrain(
+    bucket: string,
+    vertexCapacity = startVertexCapacity(
+      GPU_TERRAIN_CAPACITY[bucket] ?? 1 << 17,
+      this.renderRadius,
+    ),
+    // A bucket made in play stays hidden until its culls compile; one made
+    // for the load warmup is compiled with the scene, so it shows.
+    compilesAhead = this.gpuTerrainRenderer !== null,
+  ) {
+    const base = this.chunkRenderer.materials.get(bucket);
+    if (!base) {
+      throw new Error(
+        "GPU terrain bucket created before chunk materials loaded.",
+      );
+    }
+    const material = base.fork();
+    material.drawsGpuSections = true;
+    let seenVersion = base.version;
+    let seenMap = base.map;
+    const { subChunks } = this.options;
+    // Room for every section of a render radius well past the game's.
+    const radius = 24;
+    const gpu: GpuTerrainArenas = new GpuTerrainArenas(
+      new GpuTerrainBucket(material, {
+        vertexCapacity,
+        sectionCapacity: (2 * radius + 1) ** 2 * subChunks,
+        positionUnits: this.chunkPositionUnits,
+        culls: this.gpuTerrainCulls,
+        beforeDraw: () => {
+          if (base.version === seenVersion && base.map === seenMap) return;
+          seenVersion = base.version;
+          seenMap = base.map;
+          material.copy(base);
+          material.drawsGpuSections = true;
+          material.needsUpdate = true;
+          // A split's forks copied the old material: make them anew.
+          const mesh = gpu.bucket.mesh;
+          if (this.seeThroughBases.get(mesh) === material) {
+            this.seeThroughTexels?.forget(material);
+            delete mesh.userData.texelPlan;
+            this.planSeeThroughTexels(mesh);
+          }
+        },
+      }),
+      (mesh, isAdded) => this.registerArenaRegionMesh(bucket, mesh, isAdded),
+      this,
+    );
+    // Laid out as its sections will be before anything compiles it: three
+    // builds a program from the attributes the geometry holds then, and a
+    // bucket compiled empty (the shared leaves and tufts, warmed with the
+    // scene before any of their sections landed) read only `sectionId`
+    // forever after: every leaf at uv 0, discarded, the trees bare.
+    if (!gpu.bucket.hasLayout) {
+      const layout = makeChunkStandInGeometry({
+        isQuantized: base.userData.isQuantized === true,
+      });
+      gpu.bucket.adoptLayout(layout);
+      layout.dispose();
+    }
+    if (compilesAhead && this.gpuTerrainRenderer) {
+      const shadowRenderer = this.localShadowProgramRenderer;
+      void gpu.bucket.compileBeforeShowing(
+        this.gpuTerrainRenderer,
+        shadowRenderer
+          ? () =>
+              this.localLights.compileShadowPrograms(shadowRenderer, {
+                always: [gpu.bucket.mesh],
+              })
+          : undefined,
+      );
+    }
+    return gpu;
+  }
+
   private registerArenaRegionMesh(
     bucket: string,
-    mesh: BatchedMesh,
+    mesh: Mesh,
     isAdded: boolean,
   ) {
     if (!isAdded) {
       this.csmRenderer?.removeSkipShadowObject(mesh);
       this.seeThroughMeshes.delete(mesh);
+      this.waterDepth.removeGpuWater(mesh);
       return;
     }
-    const material = mesh.material as CustomChunkShaderMaterial;
+    const material = mesh.material as ChunkMaterial;
     mesh.userData.materialBucket = bucket;
+    const gpu = mesh.userData.gpuTerrain as GpuTerrainBucket | undefined;
+    if (gpu && this.fluidBuckets.has(bucket) && this.orderIndependent) {
+      // A fluid drawn from the GPU: blended with the water's render order,
+      // its depth drawn by the water-depth pass through a stand-in that
+      // culls for itself, and the frame copied for refraction when it
+      // draws outside the accumulation (which hands it the scene itself).
+      mesh.renderOrder = transparentChunkRenderOrder(true, material.depthWrite);
+      this.waterDepth.addGpuWater(mesh, (renderer, camera) =>
+        gpu.cullFor(renderer, camera),
+      );
+      const cull = mesh.onBeforeRender;
+      mesh.onBeforeRender = (...args) => {
+        cull.apply(mesh, args);
+        if (!this.orderIndependent?.isOpen) {
+          this.captureWaterRefraction(callbackRenderer(args[0]));
+        }
+      };
+      if (material.userData.skipShadow === true) {
+        this.csmRenderer?.addSkipShadowObject(mesh);
+      }
+      return;
+    }
     if (!material.transparent) {
       this.csmRenderer?.addSkipShadowObject(mesh);
       return;
@@ -8341,8 +9083,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     this.chunkPipeline = new ChunkPipeline();
     this.meshPipeline = new MeshPipeline();
     this.chunkRenderer = new ChunkRenderer();
-    this.refractionCapture = this.chunkRenderer.uniforms.sceneColor
-      .value as FramebufferTexture;
+    this.refractionCapture = makeSceneColorTexture();
     const orderIndependent = this.options.orderIndependentTransparency;
     if (orderIndependent) {
       const defaults = defaultOrderIndependentTransparencyOptions;
@@ -8359,13 +9100,16 @@ export class World<T = any> extends Scene implements NetIntercept {
         // The volumetric deck draws after the composite, so it must not
         // paint over a pane or portal in front of it: what of it lies
         // behind the blended layers draws here, under them.
-        beforeComposite: (renderer, scene, camera, layers) =>
-          this.volumetricClouds?.drawBehindBlended(
-            renderer,
-            scene,
-            camera,
-            layers,
-          ),
+        beforeComposite: (renderer, camera, layers) => {
+          this.lendSceneDepthToClouds(renderer);
+          this.volumetricClouds?.drawBehindBlended(renderer, camera, layers);
+        },
+        // The deck's half-size march, for a frame with no blended layers
+        // (with them, the draw under their composite has made it).
+        beforeAfter: (renderer, camera) => {
+          this.lendSceneDepthToClouds(renderer);
+          this.volumetricClouds?.prepare(renderer, camera);
+        },
         // Water refracts what lies beyond it: glass, particles and farther
         // water behind its nearest face join the scene it reads before it
         // draws.
@@ -8377,8 +9121,8 @@ export class World<T = any> extends Scene implements NetIntercept {
       this.seeThroughTexels = new SeeThroughTexelSplit(
         { hole: SEE_THROUGH_ALPHA_TEST, solid: options.solidTexelAlpha },
         (material) => {
-          const fork = (material as ShaderMaterial).isShaderMaterial
-            ? forkChunkMaterial(material as CustomChunkShaderMaterial)
+          const fork = isChunkMaterial(material)
+            ? forkChunkMaterial(material)
             : material.clone();
           forwardDraws(fork, material);
           return fork;
@@ -8443,8 +9187,12 @@ export class World<T = any> extends Scene implements NetIntercept {
       return !!block && block.isOpaque;
     };
     // Static caster collection for local shadow world cells: the chunk
-    // groups whose columns intersect the light's range sphere. Rendering a
-    // face from just these skips a whole-scene traversal per face.
+    // groups whose columns intersect the light's range sphere, and the
+    // region arena pages over them, where the terrain, stone and leaves of
+    // those chunks live (the groups hold only what no arena batches; a torch
+    // collected the groups alone, and none of its shadows had a wall or a
+    // tree in them). Rendering a face from just these skips a whole-scene
+    // traversal per face.
     this.localLights.shadows.getStaticCasterRoots = (x, _y, z, radius, out) => {
       const { chunkSize } = this.options;
       const minCx = Math.floor((x - radius) / chunkSize);
@@ -8458,6 +9206,9 @@ export class World<T = any> extends Scene implements NetIntercept {
             out.push(chunk.group);
           }
         }
+      }
+      for (const arenas of this.arenaSets.values()) {
+        arenas.collectPagesIn(minCx, maxCx, minCz, maxCz, out);
       }
     };
 
@@ -8488,10 +9239,24 @@ export class World<T = any> extends Scene implements NetIntercept {
       this.localLights.options.csmFarCascadeUnits,
     );
 
-    const chunkUniforms = {
-      ...this.chunkRenderer.uniforms,
-      ...this.options.chunkUniformsOverwrite,
-    };
+    const chunkUniforms = this.chunkRenderer.uniforms;
+    for (const [key, value] of Object.entries(
+      this.options.chunkUniformValues,
+    )) {
+      const uniform = (chunkUniforms as Record<string, { value: unknown }>)[
+        key
+      ];
+      if (uniform && typeof uniform.value === "number" && value !== undefined) {
+        uniform.value = value;
+      }
+    }
+
+    // Every node material in the world that does not fog itself takes the
+    // chunks' fog after its own shading (three applies a scene's fog node
+    // to each material with `fog` on).
+    (this as unknown as { fogNode: unknown }).fogNode = worldFogNode(
+      this.skyFogInputsOf(chunkUniforms),
+    );
 
     // One set of glow uniforms for the dome and every fogged surface.
     this.sky = new Sky(skyOptions, {
@@ -8502,90 +9267,31 @@ export class World<T = any> extends Scene implements NetIntercept {
       sunDiscColor: chunkUniforms.skySunDiscColor,
       moonDiscColor: chunkUniforms.skyMoonDiscColor,
       discRadii: chunkUniforms.skyDiscRadii,
+      moonFace: chunkUniforms.skyMoonFace,
     });
     this.clouds = new Clouds({
       ...cloudsOptions,
-      uFogColor: cloudsOptions.uFogColor ?? chunkUniforms.fogColor,
-      uFogHeightOrigin:
-        cloudsOptions.uFogHeightOrigin ?? chunkUniforms.fogHeightOrigin,
-      uFogHeightDensity:
-        cloudsOptions.uFogHeightDensity ?? chunkUniforms.fogHeightDensity,
-      uSkyFogTopColor:
-        cloudsOptions.uSkyFogTopColor ?? chunkUniforms.skyFogTopColor,
-      uSkyFogMiddleColor:
-        cloudsOptions.uSkyFogMiddleColor ?? chunkUniforms.skyFogMiddleColor,
-      uSkyFogBottomColor:
-        cloudsOptions.uSkyFogBottomColor ?? chunkUniforms.skyFogBottomColor,
-      uSkyFogOffset: cloudsOptions.uSkyFogOffset ?? chunkUniforms.skyFogOffset,
-      uSkyFogVoidOffset:
-        cloudsOptions.uSkyFogVoidOffset ?? chunkUniforms.skyFogVoidOffset,
-      uSkyFogExponent:
-        cloudsOptions.uSkyFogExponent ?? chunkUniforms.skyFogExponent,
-      uSkyFogExponent2:
-        cloudsOptions.uSkyFogExponent2 ?? chunkUniforms.skyFogExponent2,
-      uSkyFogDimension:
-        cloudsOptions.uSkyFogDimension ?? chunkUniforms.skyFogDimension,
-      uSkyFogStrength:
-        cloudsOptions.uSkyFogStrength ?? chunkUniforms.skyFogStrength,
-      uCloudEndFadeNear:
-        cloudsOptions.uCloudEndFadeNear ?? chunkUniforms.fogNear,
-      uCloudEndFadeFar: cloudsOptions.uCloudEndFadeFar ?? chunkUniforms.fogFar,
-      uSunDirection:
-        cloudsOptions.uSunDirection ??
+      atmosphere:
+        cloudsOptions.atmosphere ?? this.skyFogInputsOf(chunkUniforms),
+      sunDirection:
+        cloudsOptions.sunDirection ??
         this.chunkRenderer.shaderLightingUniforms.sunDirection,
-      uSunColor:
-        cloudsOptions.uSunColor ??
+      sunColor:
+        cloudsOptions.sunColor ??
         this.chunkRenderer.shaderLightingUniforms.sunColor,
-      uSunlightIntensity:
-        cloudsOptions.uSunlightIntensity ?? chunkUniforms.sunlightIntensity,
-      uDirectSunlight:
-        cloudsOptions.uDirectSunlight ??
-        this.chunkRenderer.shaderLightingUniforms.directSunlight,
-      uCameraSubmersion:
-        cloudsOptions.uCameraSubmersion ?? chunkUniforms.cameraSubmersion,
-      uCameraWaterPlaneY:
-        cloudsOptions.uCameraWaterPlaneY ?? chunkUniforms.cameraWaterPlaneY,
-      uUnderwaterAmbient:
-        cloudsOptions.uUnderwaterAmbient ?? chunkUniforms.underwaterAmbient,
-      skyGlow: cloudsOptions.skyGlow ?? this.sky.glow,
+      sunlightIntensity:
+        cloudsOptions.sunlightIntensity ?? chunkUniforms.sunlightIntensity,
+      endFadeNear: cloudsOptions.endFadeNear ?? chunkUniforms.fogNear,
+      endFadeFar: cloudsOptions.endFadeFar ?? chunkUniforms.fogFar,
     });
     this.add(this.sky, this.clouds);
     if (this.options.volumetricCloudsOptions) {
       this.setVolumetricClouds(this.options.volumetricCloudsOptions);
     }
-    if (this.orderIndependent) {
-      const { open, split, close } = this.orderIndependent;
-      this.add(open, split, close);
-    }
-
     const lighting = this.chunkRenderer.shaderLightingUniforms;
     this.farTerrain = new FarTerrain(
       {
-        fogColor: chunkUniforms.fogColor,
-        fogNear: chunkUniforms.fogNear,
-        fogFar: chunkUniforms.fogFar,
-        fogHeightOrigin: chunkUniforms.fogHeightOrigin,
-        fogHeightDensity: chunkUniforms.fogHeightDensity,
-        fogVerticalBlend: chunkUniforms.fogVerticalBlend,
-        skyFogTopColor: chunkUniforms.skyFogTopColor,
-        skyFogMiddleColor: chunkUniforms.skyFogMiddleColor,
-        skyFogBottomColor: chunkUniforms.skyFogBottomColor,
-        skyFogOffset: chunkUniforms.skyFogOffset,
-        skyFogVoidOffset: chunkUniforms.skyFogVoidOffset,
-        skyFogExponent: chunkUniforms.skyFogExponent,
-        skyFogExponent2: chunkUniforms.skyFogExponent2,
-        skyFogDimension: chunkUniforms.skyFogDimension,
-        skyFogStrength: chunkUniforms.skyFogStrength,
-        sunlightIntensity: chunkUniforms.sunlightIntensity,
-        directSunlight: lighting.directSunlight,
-        skyGlow: this.sky.glow,
-        minLightLevel: chunkUniforms.minLightLevel,
-        baseAmbient: chunkUniforms.baseAmbient,
-        faceShades: chunkUniforms.faceShades,
-        cameraSubmersion: chunkUniforms.cameraSubmersion,
-        cameraWaterPlaneY: chunkUniforms.cameraWaterPlaneY,
-        underwaterAmbient: chunkUniforms.underwaterAmbient,
-        underwaterViewScale: chunkUniforms.underwaterViewScale,
+        ...this.skyFogInputsOf(chunkUniforms),
         sunDirection: lighting.sunDirection,
         sunColor: lighting.sunColor,
         ambientColor: lighting.ambientColor,
@@ -8593,16 +9299,9 @@ export class World<T = any> extends Scene implements NetIntercept {
         skyMiddleColor: lighting.skyMiddleColor,
         waterFresnelStrength: lighting.waterFresnelStrength,
         waterTint: lighting.waterTint,
-        farCoverMask: chunkUniforms.farCoverMask,
-        farCover: chunkUniforms.farCover,
-        farSeam: chunkUniforms.farSeam,
-        farBlockFromWorld: chunkUniforms.farBlockFromWorld,
-        surfaceWeather: chunkUniforms.surfaceWeather,
-        surfaceWeatherMap: chunkUniforms.surfaceWeatherMap,
-        surfaceWeatherWindow: chunkUniforms.surfaceWeatherWindow,
-        surfaceWeatherLine: chunkUniforms.surfaceWeatherLine,
-        surfaceCoatColor: chunkUniforms.surfaceCoatColor,
-        surfaceWind: chunkUniforms.surfaceWind,
+        waterLookMirror: lighting.waterLookMirror,
+        celestialDirection: lighting.celestialDirection,
+        directSunlight: lighting.directSunlight,
       },
       {
         distance: this.options.farTerrainDistance,
@@ -8623,7 +9322,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     this.csmRenderer?.addNeverCaster(this.farTerrain);
 
     this.physics = new PhysicsEngine(
-      this.getCollisionAABBsAt,
+      this.collisionBoxesForSweep,
       (vx: number, vy: number, vz: number) => {
         const chunk = this.getChunkByPosition(vx, vy, vz);
         if (!chunk) return false;
@@ -8678,138 +9377,198 @@ export class World<T = any> extends Scene implements NetIntercept {
     this.chunkRenderer.uniforms.showGreedyDebug.value = show ? 1.0 : 0.0;
   }
 
-  private processLightUpdates = (updates: BlockUpdateWithSource[]) => {
+  /**
+   * Apply updates from `updates[from]` on, in order, until `limit` of them
+   * are applied or the slice's time is spent. Returns the position it
+   * stopped at: everything before it is applied and analysed for light.
+   */
+  private processLightUpdates = (
+    updates: BlockUpdateWithSource[],
+    from = 0,
+    limit = Infinity,
+  ): number => {
     const startTime = performance.now();
-    const startSequenceId = this.deltaSequenceCounter;
 
-    const { maxHeight, maxLightsUpdateTime } = this.options;
+    const { maxHeight } = this.options;
+    // The writes stop early enough to leave the light analysis of what was
+    // written its share of the slice.
+    const writeBudgetMs = this.updateSliceMs() * World.UPDATE_SLICE_WRITE_SHARE;
 
     const processedUpdates: ProcessedUpdate[] = [];
-    let processedCount = 0;
+    // How far into `updates` the slice got. Counted by position, since an
+    // update outside the world's height is passed over without being
+    // processed.
+    let consumed = from;
+    const end = Math.min(updates.length, from + limit);
 
-    for (const update of updates) {
-      // Budget check before each write, never before the first: a slice
-      // always makes progress, and the tail is returned to the caller to
-      // continue next frame. Running out of budget is the design, not an
-      // anomaly, so it is not logged.
-      if (performance.now() - startTime > maxLightsUpdateTime) {
-        break;
-      }
+    this.sliceTrackedSections = this.sliceTrackedSectionsScratch;
+    this.sliceTrackedSections.length = 0;
 
-      const {
-        source,
-        update: {
-          type,
-          vx,
-          vy,
-          vz,
-          rotation,
-          yRotation,
-          stateBits,
-          stage,
-          isWaterlogged,
-          waterlogLevel,
-        },
-      } = update;
+    try {
+      for (; consumed < end; consumed++) {
+        // Budget check before a write, never before the first: a slice always
+        // makes progress, and the tail is returned to the caller to continue
+        // next frame. Running out of budget is the design, not an anomaly, so
+        // it is not logged. The clock is read every few writes: a write costs
+        // about what reading it does.
+        if (
+          consumed > from &&
+          ((consumed - from) & 7) === 0 &&
+          performance.now() - startTime > writeBudgetMs
+        ) {
+          break;
+        }
 
-      if (vy < 0 || vy >= maxHeight) continue;
-
-      const currentId = this.getVoxelAt(vx, vy, vz);
-      const currentBlock = this.getBlockById(currentId);
-      const newBlock = this.getBlockById(type);
-      const currentRotation = this.getVoxelRotationAt(vx, vy, vz);
-      const currentStage = this.getVoxelStageAt(vx, vy, vz);
-      const newRotation = BlockRotation.encode(rotation, yRotation);
-
-      const packed = BlockUtils.insertAll(
-        newBlock.id,
-        newBlock.rotatable || newBlock.yRotatable ? newRotation : undefined,
-        stage,
-        isWaterlogged,
-        waterlogLevel,
-      );
-      const newValue = newBlock.rotationBitsAreState
-        ? withStateBits(packed, stateBits ?? 0)
-        : packed;
-      this.attemptBlockCache(vx, vy, vz, newValue, source);
-      const oldRaw = this.getRawVoxelAt(vx, vy, vz);
-
-      this.activeBlockUpdateSource = source;
-      try {
-        this.setVoxelAt(vx, vy, vz, type);
-        this.setVoxelStageAt(vx, vy, vz, stage);
-        this.setVoxelWaterloggedAt(vx, vy, vz, isWaterlogged ?? false);
-        this.setVoxelWaterlogLevelAt(vx, vy, vz, waterlogLevel ?? 0);
-
-        if (newBlock.rotationBitsAreState) {
-          const chunk = this.getChunkByPosition(vx, vy, vz);
-          chunk?.setRawValue(
+        const {
+          source,
+          isOwnEdit,
+          update: {
+            type,
             vx,
             vy,
             vz,
-            withStateBits(chunk.getRawValue(vx, vy, vz), stateBits ?? 0),
+            rotation,
+            yRotation,
+            stateBits,
+            stage,
+            isWaterlogged,
+            waterlogLevel,
+          },
+        } = updates[consumed];
+
+        if (vy < 0 || vy >= maxHeight) continue;
+
+        // One read of the voxel's word answers everything about what it held;
+        // one write below puts the whole new word in.
+        const chunk = this.getChunkByPosition(vx, vy, vz);
+        const oldRaw = chunk ? chunk.getRawValue(vx, vy, vz) : 0;
+        const currentId = BlockUtils.extractID(oldRaw);
+        const currentBlock = this.getBlockById(currentId);
+        const newBlock = this.getBlockById(type);
+        const currentRotation = rotationInWord(currentBlock, oldRaw);
+        const currentStage = BlockUtils.extractStage(oldRaw);
+        const newRotation =
+          rotation || yRotation
+            ? BlockRotation.encode(rotation, yRotation)
+            : UNTURNED;
+
+        const packed = BlockUtils.insertAll(
+          newBlock.id,
+          newBlock.rotatable || newBlock.yRotatable ? newRotation : undefined,
+          stage,
+          isWaterlogged,
+          waterlogLevel,
+        );
+        const newValue = newBlock.rotationBitsAreState
+          ? withStateBits(packed, stateBits ?? 0)
+          : packed;
+        if (chunk && oldRaw !== newValue) {
+          this.recordVoxelHistory(vx, vy, vz, oldRaw);
+          this.triggerBlockUpdateListeners(
+            vx,
+            vy,
+            vz,
+            oldRaw,
+            newValue,
+            source,
+            chunk,
           );
+        }
+
+        // The word the voxel holds afterwards: the id as it was sent, then
+        // every other field, each written whether or not it is zero, so a
+        // field going back to zero (a stage returning to 0, a rotation back
+        // to 0) lands like any other change.
+        let word = BlockUtils.insertID(0, type);
+        word = BlockUtils.insertStage(word, stage);
+        word = BlockUtils.insertWaterlogged(word, isWaterlogged ?? false);
+        word = BlockUtils.insertWaterlogLevel(word, waterlogLevel ?? 0);
+        if (newBlock.rotationBitsAreState) {
+          word = withStateBits(word, stateBits ?? 0);
         } else if (newBlock.rotatable || newBlock.yRotatable) {
-          this.setVoxelRotationAt(vx, vy, vz, newRotation);
+          word = BlockUtils.insertRotation(word, newRotation);
+        }
+        word >>>= 0;
+        const writtenRotation = chunk
+          ? rotationInWord(newBlock, word)
+          : UNTURNED;
+
+        if (chunk && word !== oldRaw) {
+          this.isActiveBlockUpdateOwnEdit = isOwnEdit === true;
+          try {
+            chunk.setRawValue(vx, vy, vz, word);
+            // The meshes hear of the change by the whole word: comparing
+            // one field at a time read a field going back to zero as
+            // unchanged, and nothing remeshed.
+            this.trackChunkAt(vx, vy, vz);
+          } finally {
+            this.isActiveBlockUpdateOwnEdit = false;
+          }
         }
 
-        // setVoxelAt rewrites the whole word, so a field going back to zero
-        // (a stage field returning to 0, a rotation back to 0) reads as
-        // unchanged to the setter after it: nothing remeshed and the light
-        // workers kept the old word. Compare the words instead.
-        if (this.getRawVoxelAt(vx, vy, vz) !== oldRaw) {
-          this.recordVoxelDelta(vx, vy, vz, {
-            oldVoxel: currentId,
-            newVoxel: type,
-            oldRotation: currentRotation,
-            newRotation: this.getVoxelRotationAt(vx, vy, vz),
-            oldStage: currentStage,
-            newStage: stage,
-          });
-          this.trackChunkAt(vx, vy, vz);
-        }
-      } finally {
-        this.activeBlockUpdateSource = null;
+        processedUpdates.push({
+          voxel: [vx, vy, vz],
+          oldId: currentId,
+          newId: type,
+          oldBlock: currentBlock,
+          newBlock: newBlock,
+          oldRotation: currentRotation,
+          newRotation: writtenRotation,
+          oldStage: currentStage,
+          stage: stage,
+        });
       }
-
-      processedUpdates.push({
-        voxel: [vx, vy, vz],
-        oldId: currentId,
-        newId: type,
-        oldBlock: currentBlock,
-        newBlock: newBlock,
-        oldRotation: currentRotation,
-        newRotation: this.getVoxelRotationAt(vx, vy, vz),
-        oldStage: currentStage,
-        stage: stage,
-      });
-
-      processedCount++;
+    } finally {
+      // Outside a slice every mark goes through.
+      this.sliceTrackedSections = null;
     }
     const lightOps = analyzeLightOperations(this, processedUpdates);
     this.blockUpdatesApplied += processedUpdates.length;
     this.lightSeedsAnalyzed += countLightSeeds(lightOps);
 
     if (this.options.useLightWorkers && lightOps.hasOperations) {
-      if (!this.accumulatedLightOps) {
-        this.accumulatedLightOps = lightOps;
-        this.accumulatedStartSequenceId = startSequenceId;
-      } else {
-        this.accumulatedLightOps = mergeLightOperations(
-          this.accumulatedLightOps,
-          lightOps,
-        );
-        this.accumulatedStartSequenceId = Math.min(
-          this.accumulatedStartSequenceId,
-          startSequenceId,
-        );
-      }
+      this.accumulatedLightOps = this.accumulatedLightOps
+        ? mergeLightOperations(this.accumulatedLightOps, lightOps)
+        : lightOps;
     } else if (lightOps.hasOperations) {
       this.executeLightOperationsSyncAll(lightOps);
     }
 
-    return updates.slice(processedCount);
+    return consumed;
   };
+
+  /** The share of a drain slice its voxel writes may take; the light
+   * analysis of what they wrote takes the rest. */
+  private static readonly UPDATE_SLICE_WRITE_SHARE = 0.7;
+  /** The share of a frame a drain slice still gets when the frame has no
+   * room left for it. */
+  private static readonly UPDATE_SLICE_LEAST_SHARE = 0.1;
+  private readonly sliceTrackedSectionsScratch: number[] = [];
+
+  /**
+   * What one slice of the voxel update drain may spend, in ms.
+   *
+   * At most `maxLightsUpdateTime`, and no more than still fits in the frame
+   * being drawn (`frameRoomMs`): the slice runs after the host's own frame
+   * work, so on a frame that began late or ran long it shrinks and the
+   * display's refresh is held while a backlog (a crater opening, a flood)
+   * drains over more frames. A fixed slice on top of every frame is what
+   * turned a mass edit into a run of missed refreshes.
+   *
+   * With no room at all a slice still gets a tenth of the pace frames are
+   * coming at, so the backlog always moves: little on a page that holds its
+   * refresh, the whole old allowance on one too slow to hold it anyway.
+   */
+  private updateSliceMs(): number {
+    const most = this.options.maxLightsUpdateTime;
+    const room = frameRoomMs();
+    if (room === null) return most;
+    const least = Math.min(
+      most,
+      framePaceMs() * World.UPDATE_SLICE_LEAST_SHARE,
+    );
+    return Math.min(most, Math.max(least, room));
+  }
 
   /**
    * Drain `blockUpdatesQueue` one budgeted slice per frame. The first slice
@@ -8818,41 +9577,45 @@ export class World<T = any> extends Scene implements NetIntercept {
    * spent its update budget.
    */
   private processClientUpdates = (deferFirstSlice = false) => {
-    if (this.blockUpdatesQueue.length === 0 || this.isTrackingChunks) {
+    if (this.queuedBlockUpdates === 0 || this.isTrackingChunks) {
       return;
     }
 
     this.isTrackingChunks = true;
 
     const processUpdatesInIdleTime = () => {
-      if (this.blockUpdatesQueue.length > 0) {
+      if (this.queuedBlockUpdates > 0) {
         // One slice per frame: at most `maxUpdatesPerUpdate` writes, and
-        // `processLightUpdates` stops early once `maxLightsUpdateTime` is
-        // spent, so a deep backlog costs a bounded piece of every frame
-        // rather than one long frame.
-        const updates = this.blockUpdatesQueue.splice(
-          0,
+        // `processLightUpdates` stops early once the slice's time
+        // (`updateSliceMs`) is spent, so a deep backlog costs a bounded
+        // piece of every frame rather than one long frame. What it did not
+        // reach stays where it is, ahead of everything queued since: order
+        // is the contract.
+        const queue = this.blockUpdatesQueue;
+        const from = this.blockUpdatesQueueHead;
+        const reached = this.processLightUpdates(
+          queue,
+          from,
           this.options.maxUpdatesPerUpdate,
         );
 
-        const remainingUpdates = this.processLightUpdates(updates);
-
-        // The unprocessed tail goes back to the FRONT. Appending it put
-        // older writes behind newer ones already queued for the same voxel,
-        // so the stale word committed last.
-        if (remainingUpdates.length > 0) {
-          this.blockUpdatesQueue.unshift(...remainingUpdates);
+        for (let i = from; i < reached; i++) {
+          if (queue[i].source === "client") {
+            this.blockUpdatesToEmit.push(queue[i].update);
+          }
         }
 
-        const processedCount = updates.length - remainingUpdates.length;
-        this.blockUpdatesToEmit.push(
-          ...updates
-            .slice(0, processedCount)
-            .filter(({ source }) => source === "client")
-            .map(({ update }) => update),
-        );
+        if (reached >= queue.length) {
+          queue.length = 0;
+          this.blockUpdatesQueueHead = 0;
+        } else if (reached >= 4096 && reached * 2 >= queue.length) {
+          queue.splice(0, reached);
+          this.blockUpdatesQueueHead = 0;
+        } else {
+          this.blockUpdatesQueueHead = reached;
+        }
 
-        if (this.blockUpdatesQueue.length > 0) {
+        if (this.queuedBlockUpdates > 0) {
           requestAnimationFrame(processUpdatesInIdleTime);
           return;
         }
@@ -8946,11 +9709,33 @@ export class World<T = any> extends Scene implements NetIntercept {
         this.urgentMeshWorkerPool.queue.length > 0)
     ) {
       // Regular meshing waits out the player's own edits; their jobs
-      // settling start it again.
+      // settling start it again. A voxel box meshed on the urgent workers
+      // (`meshVoxelBox` with `isUrgent`) settles without a pass of its own,
+      // so with sections waiting this pass is asked for again next frame:
+      // without it a section dirtied while a box was meshing kept its old
+      // mesh until some later edit happened to start a pass.
+      if (this.meshPipeline.dirtyCount > 0) {
+        this.scheduleDirtyChunkProcessing();
+      }
       return;
     }
 
     const now = performance.now();
+    // An edit changes voxels and light. Its remesh used to start on the
+    // voxels alone, a few milliseconds before the light worker answered, and
+    // the answer then dirtied the same section again: every break and place
+    // meshed, uploaded and drew its section twice, the first time with the
+    // old light. The light batch's completion comes back through here, so
+    // the urgent lane holds for it and one remesh carries both. Bounded: a
+    // flood that takes longer than the wait is meshed without, as before.
+    if (
+      urgentKeys.length > 0 &&
+      this.isLightWorkPending() &&
+      this.meshPipeline.urgentWaitMs(now) < URGENT_MESH_LIGHT_WAIT_MS
+    ) {
+      this.scheduleDirtyChunkProcessing();
+      return;
+    }
     if (now - this.meshDispatchWindowAt > MESH_DISPATCH_WINDOW_MS) {
       this.meshDispatchWindowAt = now;
       this.meshDispatchesInWindow = 0;
@@ -8996,7 +9781,14 @@ export class World<T = any> extends Scene implements NetIntercept {
         this.meshCandidatesAt = now;
         candidates = this.meshCandidates;
         isRefreshed = true;
-        if (candidates.length === 0) return;
+        if (candidates.length === 0) {
+          // Rebuilds waiting out their cooldown: nothing announces its
+          // end, so the next frame's pass looks again.
+          if (this.meshPipeline.hasCoolingRebuilds) {
+            this.scheduleDirtyChunkProcessing();
+          }
+          return;
+        }
       }
       if (this.meshDispatchesInWindow >= this.options.maxMeshesPerUpdate) {
         this.scheduleDirtyChunkProcessing();
@@ -9040,6 +9832,15 @@ export class World<T = any> extends Scene implements NetIntercept {
       this.scheduleDirtyChunkProcessing();
     }
   };
+
+  /** Whether light the mesher has not seen yet is queued or being computed. */
+  private isLightWorkPending(): boolean {
+    return (
+      this.activeLightBatch !== null ||
+      this.lightJobQueue.length > 0 ||
+      this.accumulatedLightOps?.hasOperations === true
+    );
+  }
 
   /**
    * Whether a dirty column's sections should be meshed now: not while a
@@ -9112,7 +9913,10 @@ export class World<T = any> extends Scene implements NetIntercept {
         generation,
       );
     } else {
-      this.pendingMeshResults.push({
+      const queue = this.meshPipeline.hasDisplayed(key)
+        ? this.pendingMeshResults
+        : this.pendingFreshMeshResults;
+      queue.push({
         cx,
         cz,
         level,
@@ -9169,13 +9973,22 @@ export class World<T = any> extends Scene implements NetIntercept {
    * contract. Leftovers reschedule for the next frame.
    */
   private drainPendingMeshResults() {
-    if (this.pendingMeshResults.length === 0) return;
+    const fresh = this.pendingFreshMeshResults;
+    const rebuilt = this.pendingMeshResults;
+    if (fresh.length === 0 && rebuilt.length === 0) return;
 
     const budgetMs = this.options.meshApplyBudgetMs;
     const start = performance.now();
 
-    while (this.pendingMeshResults.length > 0) {
-      const result = this.pendingMeshResults.shift();
+    while (fresh.length > 0 || rebuilt.length > 0) {
+      // New ground first; a rebuild still lands after every few of them, so
+      // a long flight does not hold a changed section back for its length.
+      const isTakingFresh =
+        fresh.length > 0 &&
+        (rebuilt.length === 0 ||
+          this.freshAppliesInARow < FRESH_APPLIES_PER_REBUILD);
+      this.freshAppliesInARow = isTakingFresh ? this.freshAppliesInARow + 1 : 0;
+      const result = isTakingFresh ? fresh.shift() : rebuilt.shift();
       if (!result) break;
       this.applyMeshResult(
         result.cx,
@@ -9188,7 +10001,7 @@ export class World<T = any> extends Scene implements NetIntercept {
       if (performance.now() - start >= budgetMs) break;
     }
 
-    if (this.pendingMeshResults.length > 0) {
+    if (fresh.length > 0 || rebuilt.length > 0) {
       this.scheduleMeshResultDrain();
     }
   }
@@ -9206,24 +10019,16 @@ export class World<T = any> extends Scene implements NetIntercept {
       return;
     }
 
-    this.scheduleLightJobs(
-      this.accumulatedLightOps,
-      this.accumulatedStartSequenceId,
-    );
+    this.scheduleLightJobs(this.accumulatedLightOps);
 
     this.accumulatedLightOps = null;
-    this.accumulatedStartSequenceId = 0;
   }
 
-  private scheduleLightJobs(
-    lightOps: LightOperations,
-    startSequenceId: number,
-  ) {
+  private scheduleLightJobs(lightOps: LightOperations) {
     const batchId = this.lightBatchIdCounter++;
 
     const jobsForBatch = buildLightJobs(
       lightOps,
-      startSequenceId,
       batchId,
       this.options,
       (color) => `light-${color}-${this.lightJobIdCounter++}`,
@@ -9253,12 +10058,11 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     this.activeLightBatch = {
       batchId,
-      startSequenceId: firstJob.startSequenceId,
       totalJobs: batchJobs.length,
       completedJobs: 0,
       results: [],
       jobs: batchJobs,
-      pendingDispatch: [...batchJobs],
+      pendingDispatch: groupLightJobs(batchJobs, this.options),
     };
 
     this.dispatchPendingLightJobs();
@@ -9266,10 +10070,10 @@ export class World<T = any> extends Scene implements NetIntercept {
 
   /**
    * Hand pending light jobs to workers, but only as many as can start right
-   * now. Dispatch serializes every chunk the job's bounding box covers, so
-   * dispatching a whole batch at once used to park the batch's worth of
-   * multi-megabyte copies in the pool queue — the same unbounded allocation
-   * that mesh dispatch already guards against.
+   * now and fit the snapshot budget. Dispatch copies every chunk a group's
+   * light can reach, so dispatching a whole batch at once used to park the
+   * batch's worth of multi-megabyte copies in the pool queue — the same
+   * unbounded allocation that mesh dispatch already guards against.
    */
   private dispatchPendingLightJobs() {
     const batch = this.activeLightBatch;
@@ -9279,107 +10083,131 @@ export class World<T = any> extends Scene implements NetIntercept {
       batch.pendingDispatch.length > 0 &&
       this.lightWorkerPool.availableCount > 0
     ) {
-      const job = batch.pendingDispatch.shift();
-      if (!job) break;
-      this.executeLightJob(job);
+      const group = batch.pendingDispatch[0];
+      const snapshotBytes = this.lightSnapshotBytes(group);
+      if (
+        this.lightSnapshotBytesInFlight > 0 &&
+        this.lightSnapshotBytesInFlight + snapshotBytes >
+          this.options.lightSnapshotBudgetBytes
+      ) {
+        // A copy coming back calls this again.
+        break;
+      }
+      batch.pendingDispatch.shift();
+      this.executeLightJobGroup(group, snapshotBytes);
     }
   }
 
-  private executeLightJob(job: LightJob) {
-    const { jobId, boundingBox, lightOps, startSequenceId, color } = job;
-    const { min, shape } = boundingBox;
-
-    const [minX, , minZ] = min;
-    const [width, , depth] = shape;
-    const maxX = minX + width - 1;
-    const maxZ = minZ + depth - 1;
-
-    const { chunkSize } = this.options;
-    const minChunkX = Math.floor(minX / chunkSize);
-    const minChunkZ = Math.floor(minZ / chunkSize);
-    const maxChunkX = Math.floor(maxX / chunkSize);
-    const maxChunkZ = Math.floor(maxZ / chunkSize);
-
-    const chunksInSpace: string[] = [];
+  /** Each chunk of a group's snapshot that is loaded and within light reach. */
+  private forEachLightSnapshotChunk(
+    group: LightJobGroup,
+    visit: (chunk: Chunk | null) => void,
+  ) {
+    const [minChunkX, minChunkZ] = group.minChunk;
+    const [maxChunkX, maxChunkZ] = group.maxChunk;
+    let index = 0;
     for (let cx = minChunkX; cx <= maxChunkX; cx++) {
       for (let cz = minChunkZ; cz <= maxChunkZ; cz++) {
-        chunksInSpace.push(ChunkUtils.getChunkName([cx, cz]));
+        const chunk = group.reachable[index++]
+          ? this.getChunkByCoords(cx, cz)
+          : undefined;
+        visit(chunk && chunk.isReady ? chunk : null);
       }
     }
+  }
 
-    // Every chunk in the box is serialized (copied) below, so the box span
-    // IS the job's memory footprint. Track the high-water mark and call out
-    // oversized boxes: a batch merged from spatially-scattered updates
-    // (random ticks across the whole render distance) can balloon into a
-    // renderer-killing burst allocation.
-    if (chunksInSpace.length > this.lightJobHighWaterChunks) {
-      this.lightJobHighWaterChunks = chunksInSpace.length;
-    }
-    if (chunksInSpace.length >= 36) {
-      console.warn(
-        `[world] light job ${jobId} spans ${chunksInSpace.length} chunks ` +
-          `(grid ${maxChunkX - minChunkX + 1}x${maxChunkZ - minChunkZ + 1}, ` +
-          `${lightOps.removals.length} removals, ${lightOps.floods.length} floods); ` +
-          `serializing this box is a large burst allocation`,
-      );
-    }
-
-    const relevantDeltas: Record<string, VoxelDelta[]> = {};
-    chunksInSpace.forEach((chunkName) => {
-      const allDeltas = this.voxelDeltas.get(chunkName) || [];
-      const recentDeltas = allDeltas.filter(
-        (d) => d.sequenceId > startSequenceId,
-      );
-
-      if (recentDeltas.length > 0) {
-        relevantDeltas[chunkName] = recentDeltas.map((delta) => ({
-          ...delta,
-          oldRotation: delta.oldRotation
-            ? JSON.parse(JSON.stringify(delta.oldRotation))
-            : undefined,
-          newRotation: delta.newRotation
-            ? JSON.parse(JSON.stringify(delta.newRotation))
-            : undefined,
-        }));
-      }
+  /** What copying a group's snapshot costs, whichever side makes the copy. */
+  private lightSnapshotBytes(group: LightJobGroup) {
+    let bytes = 0;
+    this.forEachLightSnapshotChunk(group, (chunk) => {
+      if (!chunk) return;
+      bytes += chunk.voxels.data.byteLength + chunk.lights.data.byteLength;
     });
+    return bytes;
+  }
+
+  private executeLightJobGroup(group: LightJobGroup, snapshotBytes: number) {
+    const { jobs } = group;
+    const [minChunkX, minChunkZ] = group.minChunk;
+    const [maxChunkX, maxChunkZ] = group.maxChunk;
 
     const chunksData: (object | null)[] = [];
     const arrayBuffers: ArrayBuffer[] = [];
+    const chunksInSpace: string[] = [];
 
-    for (let cx = minChunkX; cx <= maxChunkX; cx++) {
-      for (let cz = minChunkZ; cz <= maxChunkZ; cz++) {
-        const chunk = this.getChunkByCoords(cx, cz);
-
-        if (chunk && chunk.isReady) {
-          const [data, buffers] = chunk.serialize();
-          chunksData.push(data);
-          arrayBuffers.push(...buffers);
-        } else {
-          chunksData.push(null);
-        }
+    this.forEachLightSnapshotChunk(group, (chunk) => {
+      if (!chunk) {
+        chunksData.push(null);
+        return;
       }
+      const [data, buffers] = chunk.serialize();
+      chunksData.push(data);
+      arrayBuffers.push(...buffers);
+      chunksInSpace.push(chunk.name);
+    });
+
+    if (chunksInSpace.length > this.lightJobHighWaterChunks) {
+      this.lightJobHighWaterChunks = chunksInSpace.length;
+    }
+    // The copies are the job's memory footprint, and this one cannot be
+    // made to wait: it is larger than the budget on its own. A batch merged
+    // from updates dense across the whole render distance can balloon into
+    // a renderer-killing burst allocation.
+    if (snapshotBytes > this.options.lightSnapshotBudgetBytes) {
+      const megabytes = (bytes: number) => Math.round(bytes / 1024 / 1024);
+      const seeds = jobs.reduce(
+        (count, { lightOps }) =>
+          count +
+          lightOps.removals.length +
+          lightOps.floods.length +
+          (lightOps.pendingRemovals?.length ?? 0),
+        0,
+      );
+      console.warn(
+        `[world] light jobs ${jobs.map((job) => job.jobId).join(", ")} copy ` +
+          `${chunksInSpace.length} chunks (${megabytes(snapshotBytes)}MB of a ` +
+          `${megabytes(this.options.lightSnapshotBudgetBytes)}MB budget, grid ` +
+          `${maxChunkX - minChunkX + 1}x${maxChunkZ - minChunkZ + 1}, ` +
+          `${seeds} seeds); this snapshot is a large burst allocation`,
+      );
+    }
+
+    this.lightSnapshotBytesInFlight += snapshotBytes;
+
+    const packedJobs = jobs.map(({ jobId, color, boundingBox, lightOps }) => ({
+      jobId,
+      color,
+      boundingBox,
+      seeds: packLightSeeds(lightOps),
+    }));
+    for (const { seeds } of packedJobs) {
+      arrayBuffers.push(seeds.buffer as ArrayBuffer);
     }
 
     this.lightWorkerPool.addJob({
       message: {
         type: "batchOperations",
-        jobId,
-        color,
-        boundingBox,
+        jobs: packedJobs,
         chunksData,
         chunkGridDimensions: [
           maxChunkX - minChunkX + 1,
           maxChunkZ - minChunkZ + 1,
         ],
         chunkGridOffset: [minChunkX, minChunkZ],
-        relevantDeltas,
-        lightOps,
         options: this.options,
       },
       buffers: arrayBuffers,
-      timeoutMs: this.options.lightJobTimeoutMs,
-      resolve: (result) => this.handleLightJobResult(job, result),
+      // The jobs run one after another in the one worker.
+      timeoutMs: this.options.lightJobTimeoutMs * jobs.length,
+      resolve: (result: { results?: LightWorkerResult[] } | null) => {
+        this.lightSnapshotBytesInFlight = Math.max(
+          0,
+          this.lightSnapshotBytesInFlight - snapshotBytes,
+        );
+        jobs.forEach((job, index) =>
+          this.handleLightJobResult(job, result?.results?.[index] ?? null),
+        );
+      },
     });
   }
 
@@ -9464,10 +10292,17 @@ export class World<T = any> extends Scene implements NetIntercept {
     }
 
     if (result?.modifiedChunks) {
-      for (const { coords, lights } of result.modifiedChunks) {
+      for (const { coords, lights, minY, maxY } of result.modifiedChunks) {
         const chunk = this.getChunkByCoords(coords[0], coords[1]);
         if (!chunk) continue;
-        mergeSingleColorResult(chunk, lights, job.color, job.boundingBox);
+        mergeSingleColorResult(
+          chunk,
+          lights,
+          job.color,
+          job.boundingBox,
+          minY,
+          maxY,
+        );
       }
     }
 
@@ -9480,24 +10315,21 @@ export class World<T = any> extends Scene implements NetIntercept {
         pendingRemovals,
       },
       boundingBox: job.boundingBox,
-      startSequenceId: job.startSequenceId,
       retryCount: job.retryCount + 1,
       batchId: job.batchId,
     };
 
     batch.totalJobs++;
     batch.jobs.push(continuationJob);
-    batch.pendingDispatch.push(continuationJob);
+    batch.pendingDispatch.push(
+      ...groupLightJobs([continuationJob], this.options),
+    );
   }
 
   private applyBatchResults(batch: LightBatch) {
     const { maxHeight, subChunks } = this.options;
     const subChunkHeight = maxHeight / subChunks;
 
-    const chunkResultsByColor = new Map<
-      string,
-      Map<LightColor, { lights: Uint32Array; boundingBox: BoundingBox }>
-    >();
     const allChunkCoords = new Map<string, Coords2>();
     const modifiedYRanges = new Map<string, { minY: number; maxY: number }>();
     const widenYRange = (
@@ -9534,19 +10366,24 @@ export class World<T = any> extends Scene implements NetIntercept {
 
     for (const result of batch.results) {
       for (const { coords, lights, minY, maxY } of result.modifiedChunks) {
+        const chunk = this.getChunkByCoords(coords[0], coords[1]);
+        if (!chunk) continue;
+        // Every job's own light goes in, over the rows it wrote and no
+        // others: two jobs of one colour can each write into a chunk their
+        // boxes both cross, and a merge of the whole column walked every
+        // row of every chunk a crater's relight touched, on the main
+        // thread.
+        mergeSingleColorResult(
+          chunk,
+          lights,
+          result.color,
+          result.boundingBox,
+          minY,
+          maxY,
+        );
+
         const key = `${coords[0]},${coords[1]}`;
         allChunkCoords.set(key, coords);
-
-        let colorMap = chunkResultsByColor.get(key);
-        if (!colorMap) {
-          colorMap = new Map();
-          chunkResultsByColor.set(key, colorMap);
-        }
-        colorMap.set(result.color, {
-          lights,
-          boundingBox: result.boundingBox,
-        });
-
         widenYRange(modifiedYRanges, key, minY, maxY);
       }
       for (const { coords, minY, maxY } of result.borderNeighbors) {
@@ -9556,17 +10393,11 @@ export class World<T = any> extends Scene implements NetIntercept {
       }
     }
 
-    for (const [key, colorMap] of chunkResultsByColor) {
-      const coords = allChunkCoords.get(key);
-      if (!coords) continue;
+    for (const [key, coords] of allChunkCoords) {
       const chunk = this.getChunkByCoords(coords[0], coords[1]);
       if (!chunk) continue;
       const modifiedYRange = modifiedYRanges.get(key);
       if (!modifiedYRange) continue;
-
-      for (const [color, result] of colorMap) {
-        mergeSingleColorResult(chunk, result.lights, color, result.boundingBox);
-      }
 
       chunk.isDirty = true;
       const [minLevel, maxLevel] = levelsFor(modifiedYRange);
@@ -9576,7 +10407,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     for (const [key, coords] of borderNeighborCoords) {
       // A neighbour that also had its own light merged was remeshed above,
       // over a range that already covers its border rows.
-      if (chunkResultsByColor.has(key)) continue;
+      if (allChunkCoords.has(key)) continue;
       if (!this.getChunkByCoords(coords[0], coords[1])) continue;
       const range = borderNeighborYRanges.get(key);
       if (!range) continue;
@@ -9745,88 +10576,96 @@ export class World<T = any> extends Scene implements NetIntercept {
     });
   };
 
+  /**
+   * The sections already marked for a remesh by the drain slice now
+   * running, or null outside one. A crater's writes land thousands to a
+   * section, and no mesh job starts inside a slice, so one mark a section
+   * a slice says everything the rest would.
+   */
+  private sliceTrackedSections: number[] | null = null;
+
   private trackChunkAt(vx: number, vy: number, vz: number) {
     if (!this.isTrackingChunks) return;
     const { chunkSize, maxHeight, subChunks } = this.options;
 
-    const voxel = [vx | 0, vy | 0, vz | 0] as Coords3;
-    const [cx, cz] = ChunkUtils.mapVoxelToChunk(voxel, chunkSize);
-    const [lcx, , lcz] = ChunkUtils.mapVoxelToChunkLocal(voxel, chunkSize);
+    const x = vx | 0;
+    const z = vz | 0;
+    const cx = Math.floor(x / chunkSize);
+    const cz = Math.floor(z / chunkSize);
+    const lcx = x - cx * chunkSize;
+    const lcz = z - cz * chunkSize;
 
     const subChunkHeight = maxHeight / subChunks;
     const level = Math.floor(vy / subChunkHeight);
+
+    // A voxel on a section's top or bottom row is read by the section past
+    // it too.
+    let otherLevel = -1;
+    if (vy % subChunkHeight === 0 && level > 0) {
+      otherLevel = level - 1;
+    } else if (
+      vy % subChunkHeight === subChunkHeight - 1 &&
+      level < subChunks
+    ) {
+      otherLevel = level + 1;
+    }
+
+    // An update this client wrote itself is the player's own edit (a lever
+    // flip, a block placed under the crosshair), whether it is sent as it is
+    // or predicts what a method will commit. Its remesh takes the urgent
+    // lane unconditionally: making interaction feel instant is the entire
+    // point of the optimistic path, and parking it behind the regular queue
+    // (and its rebuild cooldown) reads as input lag: 60 ms on a quiet
+    // section, 200 ms and more on a second click or a remesh-heavy one.
+    const isUrgent = this.isActiveBlockUpdateOwnEdit;
 
     // A border voxel is read by the meshes next door: the adjacent chunk on
     // each border side it touches, and at a corner the diagonal one too
     // (vertex light averaging reaches it). All four corners, not only the
     // two on the main diagonal.
-    const chunkCoordsList: Coords2[] = [[cx, cz]];
-    const dxs = lcx === 0 ? [-1] : lcx === chunkSize - 1 ? [1] : [];
-    const dzs = lcz === 0 ? [-1] : lcz === chunkSize - 1 ? [1] : [];
-    for (const dx of [...dxs, 0]) {
-      for (const dz of [...dzs, 0]) {
-        if (dx === 0 && dz === 0) continue;
-        chunkCoordsList.push([cx + dx, cz + dz]);
-      }
+    const dx = lcx === 0 ? -1 : lcx === chunkSize - 1 ? 1 : 0;
+    const dz = lcz === 0 ? -1 : lcz === chunkSize - 1 ? 1 : 0;
+
+    this.trackSections(cx, cz, level, otherLevel, isUrgent);
+    if (dx !== 0 && dz !== 0) {
+      this.trackSections(cx + dx, cz + dz, level, otherLevel, isUrgent);
     }
-
-    const levels: number[] = [];
-
-    if (vy % subChunkHeight === 0 && level > 0) {
-      levels.push(level - 1);
-    } else if (
-      vy % subChunkHeight === subChunkHeight - 1 &&
-      level < subChunks
-    ) {
-      levels.push(level + 1);
-    }
-    levels.push(level);
-
-    // A client-sourced update is the player's own edit (a lever flip, a
-    // block placed under the crosshair). Its remesh takes the urgent lane
-    // unconditionally: making interaction feel instant is the entire point
-    // of the optimistic path, and parking it behind the regular queue reads
-    // as input lag whenever the surrounding chunks are remesh-heavy.
-    const isUrgent = this.activeBlockUpdateSource === "client";
-
-    for (const [chunkX, chunkZ] of chunkCoordsList) {
-      for (const lvl of levels) {
-        this.meshPipeline.onVoxelChange(chunkX, chunkZ, lvl, isUrgent);
-      }
-    }
+    if (dx !== 0) this.trackSections(cx + dx, cz, level, otherLevel, isUrgent);
+    if (dz !== 0) this.trackSections(cx, cz + dz, level, otherLevel, isUrgent);
   }
 
-  private recordVoxelDelta(
-    px: number,
-    py: number,
-    pz: number,
-    deltaData: Partial<
-      Omit<VoxelDelta, "coords" | "timestamp" | "sequenceId" | "newRaw">
-    >,
+  /** Sections a slice remembers marking; past this it marks without
+   * remembering. */
+  private static readonly SLICE_TRACKED_SECTIONS = 96;
+
+  private trackSections(
+    cx: number,
+    cz: number,
+    level: number,
+    otherLevel: number,
+    isUrgent: boolean,
   ) {
-    const chunkName = ChunkUtils.getChunkName(
-      ChunkUtils.mapVoxelToChunk(
-        [px | 0, py | 0, pz | 0],
-        this.options.chunkSize,
-      ),
-    );
+    if (otherLevel >= 0) this.trackSection(cx, cz, otherLevel, isUrgent);
+    this.trackSection(cx, cz, level, isUrgent);
+  }
 
-    const delta: VoxelDelta = {
-      coords: [px | 0, py | 0, pz | 0],
-      oldVoxel: deltaData.oldVoxel ?? 0,
-      newVoxel: deltaData.newVoxel ?? 0,
-      oldRotation: deltaData.oldRotation,
-      newRotation: deltaData.newRotation,
-      oldStage: deltaData.oldStage,
-      newStage: deltaData.newStage,
-      newRaw: this.getRawVoxelAt(px, py, pz),
-      timestamp: performance.now(),
-      sequenceId: this.deltaSequenceCounter++,
-    };
-
-    const deltas = this.voxelDeltas.get(chunkName) || [];
-    deltas.push(delta);
-    this.voxelDeltas.set(chunkName, deltas);
+  private trackSection(
+    cx: number,
+    cz: number,
+    level: number,
+    isUrgent: boolean,
+  ) {
+    const tracked = this.sliceTrackedSections;
+    if (tracked) {
+      // Twenty bits a chunk coordinate, then the level and the lane: one
+      // number names the mark, exactly, for any chunks loaded together.
+      const mark =
+        (((cx & 0xfffff) * 0x100000 + (cz & 0xfffff)) * 1024 + level) * 2 +
+        (isUrgent ? 1 : 0);
+      if (tracked.indexOf(mark) !== -1) return;
+      if (tracked.length < World.SLICE_TRACKED_SECTIONS) tracked.push(mark);
+    }
+    this.meshPipeline.onVoxelChange(cx, cz, level, isUrgent);
   }
 
   private markChunkForRemesh(coords: Coords2) {
@@ -9987,7 +10826,11 @@ export class World<T = any> extends Scene implements NetIntercept {
     chunk.plantsShown = wanted;
 
     const [cx, cz] = chunk.coords;
-    const plants = this.arenaSets.get(SHARED_CUTOUT_PLANT_MATERIAL_KEY);
+    const plants: (ChunkRegionArenas | GpuTerrainArenas)[] = [];
+    for (const bucket of this.plantBuckets) {
+      const arenas = this.arenaSets.get(bucket);
+      if (arenas) plants.push(arenas);
+    }
     for (const [level, meshes] of chunk.meshes) {
       const isLevelVisible =
         chunk.sectionVisibleMask === null ||
@@ -9995,7 +10838,9 @@ export class World<T = any> extends Scene implements NetIntercept {
       for (const mesh of meshes) {
         if (mesh.userData?.isPlant) mesh.visible = wanted && isLevelVisible;
       }
-      plants?.setSectionVisible(cx, cz, level, wanted && isLevelVisible);
+      for (const arenas of plants) {
+        arenas.setSectionVisible(cx, cz, level, wanted && isLevelVisible);
+      }
     }
   }
 
@@ -10052,8 +10897,7 @@ export class World<T = any> extends Scene implements NetIntercept {
     const isLevelVisible = mask === null || ((mask >> level) & 1) === 1;
     return (
       isLevelVisible &&
-      (bucket !== SHARED_CUTOUT_PLANT_MATERIAL_KEY ||
-        chunk.plantsShown !== false) &&
+      (!this.plantBuckets.has(bucket) || chunk.plantsShown !== false) &&
       (bucket !== SHARED_TUFTS_MATERIAL_KEY || chunk.tuftsShown !== false)
     );
   }
@@ -10170,9 +11014,19 @@ export class World<T = any> extends Scene implements NetIntercept {
 
       // A chunk landing where the far layer draws stays hidden until all
       // of it has meshed, the far layer drawing its column meanwhile
-      // (`FarTerrain.isHeld`); asked live, so the frame it finishes is the
-      // frame it shows and the far layer steps aside.
-      if (this.farTerrain.isHeld(cx, cz) && this.isFarColumnPending(cx, cz)) {
+      // (`FarTerrain.hidesChunk`): asked live, before the far layer's
+      // update, which holds exactly what this hides, so the frame it lands
+      // it hides and the frame it finishes it shows as the far layer steps
+      // aside. A chunk with nothing in the scene has nothing to hide.
+      // (With the far layer off it hides nothing, and the question is not
+      // even put: asking builds a closure a chunk a frame.)
+      if (
+        chunk.group.parent &&
+        this.farTerrain.visible &&
+        this.farTerrain.hidesChunk(cx, cz, () =>
+          this.isFarColumnPending(cx, cz),
+        )
+      ) {
         chunk.group.visible = false;
         // Its arena slots draw outside the group, so they hide with it.
         this.applySectionVisibility(chunk, 0);
@@ -10187,18 +11041,9 @@ export class World<T = any> extends Scene implements NetIntercept {
       // sees, so a sealed interior collapses either way.
       const isShadowSafe = distanceSquared <= shadowSafeSquared;
 
-      let sectionMask = allVisibleMask;
-      if (graph) {
-        sectionMask = 0;
-        for (let level = 0; level < subChunks; level++) {
-          const isSectionShown = isShadowSafe
-            ? graph.isSectionReached(cx, cz, level)
-            : graph.isSectionVisible(cx, cz, level);
-          if (isSectionShown) {
-            sectionMask |= 1 << level;
-          }
-        }
-      }
+      const sectionMask = graph
+        ? graph.columnMask(cx, cz, isShadowSafe)
+        : allVisibleMask;
 
       this.applySectionVisibility(chunk, sectionMask);
 

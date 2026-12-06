@@ -47,6 +47,9 @@ impl World {
             MessageType::Chat => self.on_chat(client_id, data),
             MessageType::Update => self.on_update(client_id, data),
             MessageType::Event => self.on_event(client_id, data),
+            // Normally staged for the tick start (`InboundVoiceBuffer`);
+            // this is the lane for a caller that hands one over directly.
+            MessageType::Voice => self.on_voice(client_id, data),
             MessageType::Transport => {
                 if self.transport_handle.is_none() {
                     warn!("Transport calls are being called, but no transport handlers set!");
@@ -456,7 +459,9 @@ impl World {
             peers.push(PeerProtocol {
                 id: pid.0.to_owned(),
                 username: name.0.to_owned(),
-                metadata: metadata.to_string(),
+                // Not `to_string`: a peer who moved last tick has a cleared
+                // scratch map until the next tick fills it again.
+                metadata: metadata.latest_json(),
             })
         }
 

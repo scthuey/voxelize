@@ -6,8 +6,15 @@ import {
   Texture,
   Vector3,
   Vector4,
-  WebGLRenderer,
-} from "three";
+  Renderer,
+} from "three/webgpu";
+
+import type { LocalLightInputs } from "../shading/local-lights";
+import {
+  placeholderTexture,
+  textureSlot,
+  worldUniform,
+} from "../shading/uniforms";
 
 import { LocalLightAirlight } from "./airlight";
 import { LightClusterGrid } from "./clustering";
@@ -35,6 +42,7 @@ import {
 } from "./types";
 
 export * from "./types";
+export { sampleFlicker } from "./flicker";
 export {
   LightSourceRegistry,
   LIGHT_FLAG_STATIC,
@@ -51,12 +59,14 @@ export { BlockProfileTable, SectionTracker } from "./scan";
 export type { EmitterBlock, ScannableChunk } from "./scan";
 export {
   BLOCK_LIGHT_OWNERSHIP_GAIN,
+  BLOCK_LIGHT_OWNERSHIP_TAIL,
   blockLightFloodRemainder,
+  blockLightOwnershipGain,
   EMISSIVE_LEVELS,
+  LAMBERT_REACH,
   LAMBERT_WRAP,
-  LOCAL_LIGHTS_DEBUG_FUNCTIONS,
-  LOCAL_LIGHTS_FUNCTIONS,
-  LOCAL_LIGHTS_UNIFORM_DECLARATIONS,
+  lambertReachGain,
+  lambertWrapAt,
 } from "./shader";
 export { ShadowFrameLedger } from "./shadow-ledger";
 export { LocalShadowScheduler } from "./shadow-scheduler";
@@ -160,9 +170,9 @@ export class LocalLights {
   };
 
   private readonly shadowUniforms = {
-    atlas: { value: null as Texture | null },
-    params: { value: new Vector4() },
-    params2: { value: new Vector4() },
+    atlas: textureSlot("depth"),
+    params: worldUniform(new Vector4()),
+    params2: worldUniform(new Vector4()),
   };
   private shadowLedgerUnitsPerFrame: number;
 
@@ -174,6 +184,11 @@ export class LocalLights {
     BlockLightProfile
   >();
   private readonly pendingScans = new Map<string, PendingScan>();
+  /** Per section: when its current scan window opened and the scans in it. */
+  private readonly scanWindows = new Map<
+    string,
+    { openedAt: number; scans: number }
+  >();
 
   private tracker: SectionTracker | null = null;
   private profileTable: BlockProfileTable | null = null;
@@ -235,35 +250,12 @@ export class LocalLights {
    * The shared uniform objects every chunk material binds. One set for the
    * whole world; updates are zero-copy.
    */
-  get uniformBindings() {
-    const u = this.grid.uniforms;
+  /** What the chunk shading reads (shading/local-lights.ts). */
+  get shadingInputs(): LocalLightInputs {
     return {
-      uLightGrid: u.lightGrid,
-      uLightData: u.lightData,
-      uLightOverflow: u.lightOverflow,
-      uLightGridOrigin: u.gridOrigin,
-      uLightGridDims: u.gridDims,
-      uLightGridCellSize: u.gridCellSize,
-      uLightGridStorageOffset: u.gridStorageOffset,
-      uLightGridCenter: u.gridCenter,
-      uLightGridHalf: u.gridHalf,
-      uLocalLightStable: u.stable,
-      uClusteredLightCount: u.clusteredCount,
-      uLocalMaskKnee: u.maskKnee,
-      uLocalSpecularStrength: u.specularStrength,
-      uLocalOwnership: u.ownership,
-      uLocalLightDebugMode: u.debugMode,
-      uEmissiveLevels: u.emissiveLevels,
-      uLocalShadowAtlas: this.shadowUniforms.atlas,
-      uLocalShadowParams: this.shadowUniforms.params,
-      uLocalShadowParams2: this.shadowUniforms.params2,
-      uAirCount: this.airlight.uniforms.count,
-      uAirPos: this.airlight.uniforms.positions,
-      uAirColor: this.airlight.uniforms.colors,
-      uRoomFillStrength: this.airlight.uniforms.fillStrength,
-      uRoomFillRangeScale: this.airlight.uniforms.fillRangeScale,
-      uRoomFillCoreScale: this.airlight.uniforms.fillCoreScale,
-      uRoomFillFloodMask: this.airlight.uniforms.fillFloodMask,
+      grid: this.grid.uniforms,
+      shadow: this.shadowUniforms,
+      air: this.airlight.uniforms,
     };
   }
 
@@ -285,8 +277,7 @@ export class LocalLights {
 
   /**
    * Re-resolve every block profile and rescan the loaded world through the
-   * bounded queue — for scan-time switches (`BLOCK_LIGHT_TUNING`'s
-   * `analyticHue`, `proxyEnergy`) flipped at runtime.
+   * bounded queue, for a change to how profiles resolve.
    */
   rebuildProfiles(): void {
     this.invalidateProfiles();
@@ -405,9 +396,10 @@ export class LocalLights {
     // idempotent) and the live depth texture must stay bound, or a frame
     // rendered before the next renderShadows samples a null atlas against
     // masks that still claim shadow data. On a real cap change the resize
-    // disposed the target, so this reads back null and the invalidated
-    // masks agree.
-    this.shadowUniforms.atlas.value = this.shadows.atlas.depthTexture;
+    // disposed the target, so this reads back the placeholder and the
+    // invalidated masks agree.
+    this.shadowUniforms.atlas.value =
+      this.shadows.atlas.depthTexture ?? placeholderTexture("depth");
   }
 
   getQualityTier(): LightQualityTier {
@@ -424,17 +416,13 @@ export class LocalLights {
   }
 
   /**
-   * On by default. Off renders the legacy frame — camera-ranked cells,
-   * popping selection, stepped window rim, shadows that blank on every
-   * nearby remesh — and exists only for A/B captures and measurements.
+   * This frame's flicker of every clustered light, for the shaders: the
+   * world calls it once a frame with its shader clock, after {@link update}
+   * (`LightClusterGrid.updateFlicker`).
    */
-  setTemporalStability(isStable: boolean): void {
-    this.grid.setTemporalStability(isStable);
-    this.shadows.setTemporalStability(isStable);
-  }
-
-  get isTemporallyStable(): boolean {
-    return this.grid.isTemporallyStable;
+  updateFlicker(timeMs: number): void {
+    if (this.isDisposed) return;
+    this.grid.updateFlicker(timeMs);
   }
 
   /**
@@ -500,6 +488,7 @@ export class LocalLights {
     for (let sectionY = 0; sectionY < subChunks; sectionY++) {
       const key = tracker.sectionKey(cx, cz, sectionY);
       this.pendingScans.delete(key);
+      this.scanWindows.delete(key);
       tracker.releaseSection(key);
     }
   }
@@ -560,8 +549,18 @@ export class LocalLights {
     if (this.pendingScans.size > 0) {
       const table = this.ensureProfileTable();
       const tracker = this.ensureTracker();
+      const { sectionRescanWindowMs, sectionRescansPerWindow } = this.options;
       for (const [key, pending] of this.pendingScans) {
         if (scanned >= this.options.maxSectionScansPerFrame) break;
+        let window = this.scanWindows.get(key);
+        if (!window || scanStart - window.openedAt >= sectionRescanWindowMs) {
+          window = { openedAt: scanStart, scans: 0 };
+          this.scanWindows.set(key, window);
+        }
+        // Scanned its share for now: it stays pending and is read again
+        // when its window closes, with whatever changed in between.
+        if (window.scans >= sectionRescansPerWindow) continue;
+        window.scans += 1;
         this.pendingScans.delete(key);
         tracker.rescanSection(key, pending.chunk, pending.sectionY, table);
         scanned++;
@@ -617,7 +616,7 @@ export class LocalLights {
    * static FIFO. A frame with zero shadow slots returns immediately.
    */
   renderShadows(
-    renderer: WebGLRenderer,
+    renderer: Renderer,
     scene: Scene,
     entities?: Object3D[],
     instancePools?: Group[],
@@ -634,7 +633,8 @@ export class LocalLights {
       this.stats,
       poolBounds,
     );
-    this.shadowUniforms.atlas.value = this.shadows.atlas.depthTexture;
+    this.shadowUniforms.atlas.value =
+      this.shadows.atlas.depthTexture ?? placeholderTexture("depth");
     const ledger = this.shadowLedger.frameStats;
     this.stats.ledgerUnitsCsm = ledger.csmNearUnits + ledger.csmFarUnits;
     this.stats.ledgerUnitsLocal =
@@ -667,13 +667,14 @@ export class LocalLights {
   }
 
   /**
-   * GPU context restored: CPU-side light state is authoritative, so all GPU
-   * textures simply re-upload. Wire this to the canvas's
-   * `webglcontextrestored` event.
+   * Builds the shadow frame's own pipelines ahead of the first shadowed
+   * light (`LocalShadowScheduler.compilePrograms`), for a load warmup.
    */
-  onContextRestored(): void {
-    this.grid.markTexturesDirty();
-    this.shadows.onContextRestored();
+  compileShadowPrograms(
+    renderer: Renderer,
+    casters?: Parameters<LocalShadowScheduler["compilePrograms"]>[1],
+  ): Promise<void> {
+    return this.shadows.compilePrograms(renderer, casters);
   }
 
   /** Start a fresh peak-cost measurement window (benchmark harnesses). */
@@ -692,6 +693,7 @@ export class LocalLights {
     this.debugOverlay?.dispose();
     this.tracker?.releaseAll();
     this.pendingScans.clear();
+    this.scanWindows.clear();
     this.grid.dispose();
     this.shadows.dispose();
   }

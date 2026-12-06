@@ -1,5 +1,5 @@
 use byteorder::{ByteOrder, LittleEndian};
-use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use hashbrown::HashMap;
 use libflate::zlib::Encoder;
 use log::warn;
@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::world::save_worker::{SaveWorker, SAVE_STALL_LIMIT};
 use crate::Vec2;
+
+/// Saves queued within this long of each other are written as one batch.
+const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
 /// Bumped whenever a chunk file needs a one-time migration on load.
 ///
@@ -36,71 +37,58 @@ pub struct ChunkSaveData {
     pub chunk_id: String,
     pub voxels: Vec<u32>,
     pub height_map: Vec<u32>,
+    /// The chunk's `write_epoch` when these bytes were taken: what landing
+    /// them on disk proves persisted.
+    pub epoch: u64,
+}
+
+/// What became of a save handed to the background thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkSaveOutcome {
+    pub coords: Vec2<i32>,
+    pub epoch: u64,
+    pub is_written: bool,
 }
 
 pub struct BackgroundChunkSaver {
-    sender: Sender<ChunkSaveData>,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    /// Keeps only the newest save per chunk (see [`SaveWorker`]); `None` for
+    /// a world that does not save chunks.
+    worker: Option<SaveWorker<Vec2<i32>, ChunkSaveData>>,
+    /// One outcome per save that reached disk or failed to. A save replaced by
+    /// a newer one for the same chunk before its flush reports nothing; the
+    /// newer one's outcome covers it.
+    outcomes: Receiver<ChunkSaveOutcome>,
 }
 
 impl BackgroundChunkSaver {
     pub fn new(folder: Option<PathBuf>) -> Self {
-        let (sender, receiver) = bounded::<ChunkSaveData>(5000);
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let (outcome_sender, outcomes) = unbounded::<ChunkSaveOutcome>();
 
-        let handle = if let Some(folder) = folder {
-            let shutdown_clone = shutdown.clone();
-            Some(thread::spawn(move || {
-                Self::background_save_loop(receiver, folder, shutdown_clone);
-            }))
-        } else {
-            None
-        };
+        let worker = folder.map(|folder| {
+            SaveWorker::new(
+                format!("chunk saves for {}", folder.display()),
+                COALESCE_WINDOW,
+                SAVE_STALL_LIMIT,
+                move |batch| Self::write_batch(batch, &folder, &outcome_sender),
+            )
+        });
 
-        Self {
-            sender,
-            shutdown,
-            handle,
-        }
+        Self { worker, outcomes }
     }
 
-    fn background_save_loop(
-        receiver: Receiver<ChunkSaveData>,
-        folder: PathBuf,
-        shutdown: Arc<AtomicBool>,
+    fn write_batch(
+        batch: HashMap<Vec2<i32>, ChunkSaveData>,
+        folder: &PathBuf,
+        outcomes: &Sender<ChunkSaveOutcome>,
     ) {
-        let flush_interval = Duration::from_millis(50);
-        let mut last_flush = Instant::now();
-        let mut pending: HashMap<Vec2<i32>, ChunkSaveData> = HashMap::new();
-
-        loop {
-            match receiver.try_recv() {
-                Ok(data) => {
-                    pending.insert(data.coords.clone(), data);
-                }
-                Err(TryRecvError::Empty) => {
-                    if shutdown.load(Ordering::Relaxed) && pending.is_empty() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    Self::flush_pending(&mut pending, &folder);
-                    break;
-                }
-            }
-
-            if last_flush.elapsed() >= flush_interval && !pending.is_empty() {
-                Self::flush_pending(&mut pending, &folder);
-                last_flush = Instant::now();
-            }
-        }
-    }
-
-    fn flush_pending(pending: &mut HashMap<Vec2<i32>, ChunkSaveData>, folder: &PathBuf) {
-        for (_, data) in pending.drain() {
-            Self::save_chunk_to_disk(&data, folder);
+        for (_, data) in batch {
+            let is_written = Self::save_chunk_to_disk(&data, folder);
+            // Nobody listening (the world is going away) is not an error.
+            let _ = outcomes.send(ChunkSaveOutcome {
+                coords: data.coords,
+                epoch: data.epoch,
+                is_written,
+            });
         }
     }
 
@@ -114,14 +102,14 @@ impl BackgroundChunkSaver {
         base64::encode(&encoded)
     }
 
-    fn save_chunk_to_disk(data: &ChunkSaveData, folder: &PathBuf) {
+    fn save_chunk_to_disk(data: &ChunkSaveData, folder: &PathBuf) -> bool {
         if let Err(e) = fs::create_dir_all(folder) {
             warn!(
                 "Failed to create chunks directory {}: {}",
                 folder.display(),
                 e
             );
-            return;
+            return false;
         }
 
         let file_data = ChunkFileData {
@@ -135,7 +123,7 @@ impl BackgroundChunkSaver {
             Ok(j) => j,
             Err(e) => {
                 warn!("Failed to serialize chunk data: {}", e);
-                return;
+                return false;
             }
         };
 
@@ -151,40 +139,50 @@ impl BackgroundChunkSaver {
                     tmp_path.display(),
                     e
                 );
-                return;
+                return false;
             }
         };
 
         if file.write_all(json_data.as_bytes()).is_err() {
             let _ = fs::remove_file(&tmp_path);
-            return;
+            return false;
         }
 
         if file.sync_all().is_err() {
             let _ = fs::remove_file(&tmp_path);
-            return;
+            return false;
         }
 
         drop(file);
 
         if fs::rename(&tmp_path, &path).is_err() {
             let _ = fs::remove_file(&tmp_path);
+            return false;
+        }
+
+        true
+    }
+
+    /// Hand a save to the background thread. Returns whether it was taken:
+    /// only a world that does not save chunks refuses.
+    pub fn queue_save(&self, data: ChunkSaveData) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        worker.submit(data.coords.clone(), |_| data);
+        true
+    }
+
+    /// Return once every save queued so far is on disk (or has failed and
+    /// reported so in [`Self::take_outcomes`]).
+    pub fn flush(&self) {
+        if let Some(worker) = &self.worker {
+            worker.flush();
         }
     }
 
-    pub fn queue_save(&self, data: ChunkSaveData) {
-        if let Err(e) = self.sender.try_send(data) {
-            warn!("Failed to queue chunk save: {}", e);
-        }
-    }
-}
-
-impl Drop for BackgroundChunkSaver {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        drop(self.sender.clone());
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    /// Outcomes of the saves the background thread finished since last asked.
+    pub fn take_outcomes(&self) -> Vec<ChunkSaveOutcome> {
+        self.outcomes.try_iter().collect()
     }
 }

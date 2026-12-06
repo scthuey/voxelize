@@ -43,6 +43,8 @@ import type {
   ViewOptions,
   VoxelCensus,
   VoxelCensusBox,
+  VoxelContents,
+  VoxelContentsBox,
   WalkDirection,
   WalkOptions,
   WalkToOptions,
@@ -513,9 +515,18 @@ export class Agent {
         // The agent's own mark: the watchdog and every reaper know this
         // browser by it, whichever Chrome runs (browser-lifecycle.ts).
         agentBrowserFlag(port),
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
+        // macOS sandboxes without setup; Linux hosts here (root, containers,
+        // cloud VMs) have no usable sandbox and Chrome refuses to start there.
+        ...(process.platform === "linux"
+          ? ["--no-sandbox", "--disable-setuid-sandbox"]
+          : []),
         "--disable-dev-shm-usage",
+        // The game draws with WebGPU; WebGL 2 is the renderer's fallback
+        // where no adapter comes up (a GPU-less cloud VM).
+        "--enable-unsafe-webgpu",
+        ...(process.platform === "linux"
+          ? ["--enable-features=Vulkan", "--use-angle=vulkan"]
+          : []),
         "--enable-webgl",
         "--ignore-gpu-blocklist",
         // ERROR and FATAL only. Chromium's INFO level mirrors every console
@@ -540,7 +551,7 @@ export class Agent {
     // The browser runs below the server and the player's browser. Like the
     // profile below, it is a nicety: a wrapped launch that fails falls back
     // to a plain one rather than costing the session.
-    const priority = lowPriorityBrowser(puppeteer.executablePath());
+    const priority = lowPriorityBrowser(await puppeteer.executablePath());
     console.log(
       `[voxelize-agent] browser priority: ${priority?.tier ?? "default"}`,
     );
@@ -1082,7 +1093,10 @@ export class Agent {
       }
     });
     page.on("pageerror", (err) => {
-      console.error("[agent-page-error]", truncateLogText(err.message));
+      console.error(
+        "[agent-page-error]",
+        truncateLogText(err instanceof Error ? err.message : String(err)),
+      );
     });
   }
 
@@ -1661,6 +1675,24 @@ export class Agent {
         }
         return bridge.voxelCensus(b);
       }, boxes),
+    );
+  }
+
+  /** What each box holds now, as the page sees it. */
+  async voxelContents(boxes: VoxelContentsBox[]): Promise<VoxelContents[]> {
+    return this.withPageTimeout(
+      "voxelContents",
+      this.defaultPageTimeoutMs,
+      () =>
+        this.page.evaluate((b) => {
+          const bridge = window.__agentRequired__();
+          if (!bridge.voxelContents) {
+            throw new Error(
+              "this page's agent bridge has no voxelContents, so what a fill replaces cannot be recorded; reload the page onto current client code",
+            );
+          }
+          return bridge.voxelContents(b);
+        }, boxes),
     );
   }
 

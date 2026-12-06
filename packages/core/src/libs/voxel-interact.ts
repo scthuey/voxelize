@@ -5,10 +5,10 @@ import {
   Color,
   Group,
   Mesh,
-  MeshBasicMaterial,
+  MeshBasicNodeMaterial,
   Object3D,
   Vector3,
-} from "three";
+} from "three/webgpu";
 
 import { World } from "../core/world";
 import {
@@ -22,6 +22,8 @@ import {
   Y_ROT_MAP_EIGHT,
   Y_ROT_MAP_FOUR,
 } from "../core/world/block";
+import { exemptFromLightCones } from "../core/world/light-cones";
+import { markNeverCaster } from "../core/world/shadow-casters";
 import { Coords3 } from "../types";
 import { ChunkUtils, MathUtils } from "../utils";
 
@@ -263,6 +265,10 @@ export class VoxelInteract extends Group {
       ...defaultOptions,
       ...options,
     });
+    exemptFromLightCones(this, "the block-selection overlay, not a surface");
+    // An outline over the block looked at shades nothing: left in, every
+    // shadow map redrawn in a frame drew its edges again as solids.
+    markNeverCaster(this);
 
     this.setup();
 
@@ -647,7 +653,7 @@ export class VoxelInteract extends Group {
     const { highlightType, highlightScale, highlightColor, highlightOpacity } =
       this.options;
 
-    const mat = new MeshBasicMaterial({
+    const mat = new MeshBasicNodeMaterial({
       color: new Color(highlightColor),
       opacity: highlightOpacity,
       transparent: true,

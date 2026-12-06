@@ -1,10 +1,22 @@
+import { AABB } from "@voxelize/aabb";
+import { Collider, Engine as PhysicsEngine } from "@voxelize/physics-engine";
 import {
   EntityMotionProtocol,
   EntityOperation,
   EntityProtocol,
   MessageProtocol,
 } from "@voxelize/protocol";
-import { Group, Vector3 } from "three";
+import {
+  type Camera,
+  Frustum,
+  Group,
+  Matrix4,
+  Sphere,
+  Vector3,
+} from "three/webgpu";
+
+import { SpriteText } from "../libs/sprite-text";
+import { releaseObject } from "../utils/three-utils";
 
 import { EntityLivenessTracker } from "./entity-liveness";
 import { NetIntercept } from "./network";
@@ -15,8 +27,22 @@ export type EntityRigidBodyMetadata = {
   fluidRatio: number;
 };
 
+/**
+ * Solid boxes the server gives an entity (its `CollidersComp`), relative to
+ * its position: `[minX, minY, minZ, maxX, maxY, maxZ]` each.
+ */
+export type EntityCollidersMetadata = [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+][];
+
 export type EntityMetadata = {
   rigidBody?: EntityRigidBodyMetadata;
+  colliders?: EntityCollidersMetadata;
 };
 
 type JsonValue =
@@ -48,6 +74,41 @@ function isJsonObject(
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Whether two decoded metadata values say the same thing. */
+function isSameJson(
+  a: JsonValue | undefined,
+  b: JsonValue | undefined,
+): boolean {
+  if (a === b) return true;
+  if (
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    a === null ||
+    b === null
+  ) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!isSameJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  let shared = 0;
+  for (const key in a) {
+    if (!(key in b) || !isSameJson(a[key], b[key])) return false;
+    shared += 1;
+  }
+  // Every key of `a` is in `b` and agrees; `b` must hold no others.
+  let total = 0;
+  for (const key in b) {
+    if (key in b) total += 1;
+  }
+  return total === shared;
+}
+
 /**
  * Merge an incoming (possibly partial) metadata update over the accumulated
  * map. `target` straddles the two replication lanes — identity
@@ -56,18 +117,46 @@ function isJsonObject(
  * carries no `position` of its own must never clobber the motion-maintained
  * one. An explicit incoming `position` (legacy full snapshots, or null)
  * still wins.
+ *
+ * A value that arrives saying what the held one already says keeps the held
+ * one. A server resends an entity's whole metadata when one key of it
+ * changes, so most of what arrives is a copy of what is here; taking the
+ * copies would retire values that have lived for seconds each time, and
+ * memory that old is only reclaimed by a major collection, whose pause is
+ * long enough to drop a frame. Left alone, the copy is freed young, for
+ * nothing. It also means a key that did not change keeps its identity.
  */
 function mergeMetadataUpdate(
   previous: MutableMetadata | null | undefined,
   incoming: MutableMetadata | null | undefined,
 ): MutableMetadata {
-  const merged: MutableMetadata = { ...(previous ?? {}), ...(incoming ?? {}) };
-  const previousTarget = previous?.target;
-  const incomingTarget = incoming?.target;
-  if (isJsonObject(previousTarget) && isJsonObject(incomingTarget)) {
-    merged.target = { ...previousTarget, ...incomingTarget };
+  const merged: MutableMetadata = { ...(previous ?? {}) };
+  if (!incoming) return merged;
+  for (const key in incoming) {
+    const arrived = incoming[key];
+    const held = previous?.[key];
+    if (key === "target" && isJsonObject(held) && isJsonObject(arrived)) {
+      merged.target = mergeTarget(held, arrived);
+    } else {
+      merged[key] = isSameJson(held, arrived) ? (held as JsonValue) : arrived;
+    }
   }
   return merged;
+}
+
+/** The held target with what arrived laid over it, or the held one itself
+ * when nothing that arrived differs from it. */
+function mergeTarget(
+  held: { [key: string]: JsonValue },
+  arrived: { [key: string]: JsonValue },
+): { [key: string]: JsonValue } {
+  let merged: { [key: string]: JsonValue } | null = null;
+  for (const key in arrived) {
+    if (key in held && isSameJson(held[key], arrived[key])) continue;
+    merged ??= { ...held };
+    merged[key] = arrived[key];
+  }
+  return merged ?? held;
 }
 
 /**
@@ -100,6 +189,102 @@ function applyMotionToMetadata(
   }
 }
 
+/** The metadata keys the motion lane owns (the server's
+ * `MOTION_METADATA_KEYS`); `target.position` rides with them. */
+const POSE_METADATA_KEYS = ["position", "direction", "rigidBody"] as const;
+
+/**
+ * One lane's share of a metadata payload: its pose keys alone, or
+ * everything but them (`target` then without its `position`, which the
+ * merge keeps from the motion lane).
+ */
+function laneOfMetadata(
+  metadata: MutableMetadata,
+  lane: "pose" | "state",
+): MutableMetadata {
+  const share: MutableMetadata = {};
+  for (const key in metadata) {
+    const isPoseKey = (POSE_METADATA_KEYS as readonly string[]).includes(key);
+    if (lane === "pose") {
+      if (isPoseKey) share[key] = metadata[key];
+      continue;
+    }
+    if (isPoseKey) continue;
+    const value = metadata[key];
+    if (key === "target" && isJsonObject(value) && "position" in value) {
+      const identity = { ...value };
+      delete identity.position;
+      share.target = identity;
+    } else {
+      share[key] = value;
+    }
+  }
+  return share;
+}
+
+function isCoords3(
+  value: JsonValue | undefined,
+): value is [number, number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((v) => typeof v === "number" && Number.isFinite(v))
+  );
+}
+
+/**
+ * The world-space box of a replicated collider box (`[minX, minY, minZ,
+ * maxX, maxY, maxZ]` relative to `position`), or `null` when it is not one
+ * the physics engine takes: finite bounds, min below max on every axis.
+ */
+function placeColliderBox(
+  box: JsonValue,
+  [px, py, pz]: [number, number, number],
+): AABB | null {
+  if (!Array.isArray(box) || box.length !== 6) return null;
+  if (!box.every((v): v is number => typeof v === "number")) return null;
+  const [minX, minY, minZ, maxX, maxY, maxZ] = box;
+  const aabb = new AABB(
+    px + minX,
+    py + minY,
+    pz + minZ,
+    px + maxX,
+    py + maxY,
+    pz + maxZ,
+  );
+  const hasFiniteBounds = [
+    aabb.minX,
+    aabb.minY,
+    aabb.minZ,
+    aabb.maxX,
+    aabb.maxY,
+    aabb.maxZ,
+  ].every(Number.isFinite);
+  return hasFiniteBounds &&
+    aabb.minX < aabb.maxX &&
+    aabb.minY < aabb.maxY &&
+    aabb.minZ < aabb.maxZ
+    ? aabb
+    : null;
+}
+
+/** Whether two replicated `colliders` values hold the same boxes. */
+function isSameColliderBoxes(a: JsonValue, b: JsonValue) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+    return false;
+  }
+  return a.every((box, i) => {
+    const other = b[i];
+    return (
+      Array.isArray(box) &&
+      Array.isArray(other) &&
+      box.length === other.length &&
+      box.every((v, j) => v === other[j])
+    );
+  });
+}
+
 export class Entity<T = any> extends Group {
   public entId: string;
 
@@ -111,6 +296,30 @@ export class Entity<T = any> extends Group {
     super();
 
     this.entId = id;
+  }
+
+  /**
+   * The scene walk's matrix update, skipped while nothing under the entity
+   * draws: an instanced creature draws from its pool, and its group holds
+   * only a hidden nametag. Hundreds of them were half the walk's objects,
+   * rebuilt every frame for nothing. A child shown again is placed on the
+   * next walk; `getWorldPosition` and `updateWorldMatrix` compute as ever.
+   */
+  override updateMatrixWorld(force?: boolean): void {
+    if (!this.hasDrawnChild()) {
+      // A parent that moved would have forced this; catch up when shown.
+      if (force) this.matrixWorldNeedsUpdate = true;
+      return;
+    }
+    super.updateMatrixWorld(force);
+  }
+
+  private hasDrawnChild(): boolean {
+    const children = this.children;
+    for (let i = 0; i < children.length; i++) {
+      if (children[i].visible) return true;
+    }
+    return false;
   }
 
   onCreate: (data: T) => void;
@@ -134,7 +343,31 @@ export class Entity<T = any> extends Group {
   setHidden?: (hidden: boolean) => void;
 
   snapToTarget?: () => void;
+
+  /**
+   * This entity's own {@link EntitiesOptions.offscreenUpdateInterval}
+   * (1: every frame, wherever it is). Unset, it takes the option.
+   */
+  offscreenUpdateInterval?: number;
+
+  /**
+   * Blocks around the entity that bound what it draws, for the off-screen
+   * test: around its group's `position`, or around the position the server
+   * last gave it when its class leaves the group at the origin and poses a
+   * child in world space. Unset, {@link OFFSCREEN_DEFAULT_RADIUS}.
+   */
+  offscreenRadius?: number;
 }
+
+/** {@link Entity.offscreenRadius} when an entity names none. */
+export const OFFSCREEN_DEFAULT_RADIUS = 2;
+/**
+ * Blocks past an entity's radius that still count as on screen: its
+ * shadow, a limb swung out, and the frames before the view turns to it.
+ */
+const OFFSCREEN_MARGIN = 4;
+/** Within this many blocks of the camera an entity updates every frame. */
+const OFFSCREEN_NEAR_DISTANCE = 16;
 
 export type EntitiesOptions = {
   /**
@@ -158,12 +391,49 @@ export type EntitiesOptions = {
    * every creature that ever streamed past the player.
    */
   releasedTickRetentionSeconds: number;
+
+  /**
+   * Frames between updates of an entity outside the camera's view and
+   * farther than a few blocks from it, staggered across entities (1: every
+   * entity every frame). An entity whose motion and pose follow the clock
+   * (damping and springs by elapsed time, poses from the shader clock)
+   * only coarsens what nobody sees. A herd posed every frame behind the
+   * player was most of a crowded frame. Needs the camera passed to
+   * {@link Entities.update}.
+   */
+  offscreenUpdateInterval: number;
+
+  /**
+   * Blocks around an entity that bound what it draws, for an entity that
+   * names no {@link Entity.offscreenRadius} of its own: the one place for a
+   * game whose classes share a way to say what they draw (a pool slot, a
+   * model), instead of a number on each class. Asked on the entity's turn
+   * of `offscreenUpdateInterval` and remembered in between. An answer under
+   * {@link OFFSCREEN_DEFAULT_RADIUS}, or none, leaves the default.
+   */
+  offscreenRadiusOf?: (entity: Entity) => number | undefined;
+
+  /**
+   * The physics engine to keep entities' replicated colliders in, usually
+   * `world.physics`: the boxes a server's `CollidersComp` gives an entity
+   * (its `colliders` metadata), placed at its replicated position for as
+   * long as it is in range, so the player stops at them as at blocks.
+   * Without one, colliders are ignored.
+   *
+   * @example
+   * ```ts
+   * const entities = new VOXELIZE.Entities({ physics: world.physics });
+   * ```
+   */
+  physics: PhysicsEngine | null;
 };
 
 const defaultOptions: EntitiesOptions = {
   stalenessTimeoutSeconds: 10,
   streamSilenceGraceSeconds: 3,
   releasedTickRetentionSeconds: 30,
+  offscreenUpdateInterval: 1,
+  physics: null,
 };
 
 /**
@@ -226,6 +496,17 @@ export class Entities extends Group implements NetIntercept {
   private lastAppliedTick: Map<string, number> = new Map();
 
   /**
+   * Server tick of the newest non-motion metadata applied per entity (or of
+   * its last lifecycle event). The two lanes are ordered apart: a server
+   * repeats an entity's last state on the reliable lane once it goes
+   * quiet, and motion for the same entity keeps arriving on the unordered
+   * one. Judged against a single watermark, whichever landed second was
+   * thrown away as stale: the repeat (the state it exists to deliver) or
+   * the entity's resting pose.
+   */
+  private lastStateTick: Map<string, number> = new Map();
+
+  /**
    * Released entities whose watermark is still held, keyed to the second
    * they were released. Insertion order is release order, so the sweep in
    * `update` stops at the first entry inside the retention window.
@@ -241,6 +522,21 @@ export class Entities extends Group implements NetIntercept {
   private motionGapSamples: number[] = [];
 
   private motionGapWindowStartMs = 0;
+
+  /**
+   * Each entity's replicated colliders in the physics engine, with the
+   * position and boxes they were placed from.
+   */
+  private colliders: Map<
+    string,
+    {
+      collider: Collider;
+      position: [number, number, number];
+      boxes: JsonValue;
+    }
+  > = new Map();
+
+  private malformedColliderTypes = new Set<string>();
 
   constructor(options: Partial<EntitiesOptions> = {}) {
     super();
@@ -286,7 +582,11 @@ export class Entities extends Group implements NetIntercept {
   }
 
   appliedTick = (id: string): number | undefined => {
-    return this.lastAppliedTick.get(id);
+    const pose = this.lastAppliedTick.get(id);
+    const state = this.lastStateTick.get(id);
+    if (pose === undefined) return state;
+    if (state === undefined) return pose;
+    return Math.max(pose, state);
   };
 
   /**
@@ -404,7 +704,9 @@ export class Entities extends Group implements NetIntercept {
           object.metadata = metadata;
           object.onUpdate?.(metadata);
           object.snapToTarget?.();
+          this.syncColliders(object, metadata);
           this.noteAppliedTick(id, messageTick);
+          this.noteStateTick(id, messageTick);
           this.liveness.touchEntity(id, nowSeconds);
           return;
         }
@@ -413,7 +715,9 @@ export class Entities extends Group implements NetIntercept {
         if (object) {
           object.metadata = metadata;
           object.onCreate?.(metadata);
+          this.syncColliders(object, metadata);
           this.noteAppliedTick(id, messageTick);
+          this.noteStateTick(id, messageTick);
           this.liveness.touchEntity(id, nowSeconds);
           this.releasedAt.delete(id);
         }
@@ -432,8 +736,15 @@ export class Entities extends Group implements NetIntercept {
 
         // Out-of-order state (possible on unordered transports) must
         // never rewind an entity — and must never resurrect one that a
-        // later lifecycle event already released.
-        if (this.isStaleFrame(id, messageTick)) {
+        // later lifecycle event already released. Each lane answers for
+        // itself: the pose (a motion payload, or a full snapshot's pose
+        // keys) against the newest pose applied, the rest of the metadata
+        // against the newest state applied (see `lastStateTick`).
+        const hasPose =
+          !!motion || (!!metadata && metadata.position !== undefined);
+        const isPoseFresh = hasPose && !this.isStaleFrame(id, messageTick);
+        const isStateFresh = !!metadata && !this.isStaleState(id, messageTick);
+        if (!isPoseFresh && !isStateFresh) {
           return;
         }
 
@@ -446,8 +757,14 @@ export class Entities extends Group implements NetIntercept {
           // callbacks metadata missing the keys they iterate
           // (position, direction, ...) — the exact shape that broke
           // game clients in production. Partial state waits for the
-          // reliable CREATE.
-          if (!metadata || metadata.position === undefined) {
+          // reliable CREATE. So does a snapshot stale on either lane: a
+          // later lifecycle event stamped both.
+          if (
+            !metadata ||
+            metadata.position === undefined ||
+            !isPoseFresh ||
+            !isStateFresh
+          ) {
             return;
           }
           object = this.createEntityOfType(type, id);
@@ -459,25 +776,35 @@ export class Entities extends Group implements NetIntercept {
         }
 
         if (object) {
+          // A payload that is old news on one lane gives only the other
+          // lane's share. One that carries no pose at all is taken whole,
+          // as it always was.
+          const isPoseStale = hasPose && !isPoseFresh;
+          const incoming = !metadata
+            ? null
+            : !isStateFresh
+              ? laneOfMetadata(metadata as MutableMetadata, "pose")
+              : isPoseStale
+                ? laneOfMetadata(metadata as MutableMetadata, "state")
+                : (metadata as MutableMetadata);
           // Merge instead of replace: compact-protocol servers send
           // motion and non-motion state independently, and metadata
           // keys are never removed server-side, so the accumulated map
           // always presents the full legacy shape to game code.
           const merged = mergeMetadataUpdate(
             object.metadata as MutableMetadata | null,
-            metadata as MutableMetadata | null,
+            incoming,
           );
-          if (motion) {
+          if (motion && isPoseFresh) {
             applyMotionToMetadata(merged, motion);
           }
           object.metadata = merged;
           object.onUpdate?.(merged);
-          this.noteAppliedTick(id, messageTick);
+          this.syncColliders(object, merged);
+          if (isPoseFresh) this.noteAppliedTick(id, messageTick);
+          if (isStateFresh) this.noteStateTick(id, messageTick);
           this.liveness.touchEntity(id, nowSeconds);
-          if (
-            isLogging &&
-            (motion || (metadata && metadata.position !== undefined))
-          ) {
+          if (isLogging && isPoseFresh) {
             this.recordMotionApplyGap(id);
           }
         }
@@ -487,6 +814,7 @@ export class Entities extends Group implements NetIntercept {
       case "DELETE":
       case "OUT_OF_RANGE": {
         this.noteAppliedTick(id, messageTick);
+        this.noteStateTick(id, messageTick);
 
         if (!object) {
           // Nothing to release, but the watermark just written still has
@@ -514,7 +842,97 @@ export class Entities extends Group implements NetIntercept {
    */
   getEntityById = (id: string) => this.map.get(id);
 
-  update = (cameraPos?: Vector3, renderDistance?: number) => {
+  /** Scratch for the off-screen test, and each entity's stagger. */
+  private readonly view = {
+    frustum: new Frustum(),
+    matrix: new Matrix4(),
+    sphere: new Sphere(),
+    place: new Vector3(),
+    frame: 0,
+    phases: new WeakMap<Entity, number>(),
+    nextPhase: 0,
+    askedRadii: new WeakMap<Entity, number>(),
+  };
+
+  /**
+   * The radius of the sphere the off-screen test puts around `entity`: its
+   * own {@link Entity.offscreenRadius}, else what
+   * {@link EntitiesOptions.offscreenRadiusOf} last answered for it (asked
+   * again when `isRefreshing`), else the default.
+   */
+  private boundOf(entity: Entity, isRefreshing: boolean): number {
+    const own = entity.offscreenRadius;
+    if (own !== undefined) return own;
+    const ask = this.options.offscreenRadiusOf;
+    if (!ask) return OFFSCREEN_DEFAULT_RADIUS;
+    const asked = this.view.askedRadii;
+    let radius = isRefreshing ? undefined : asked.get(entity);
+    if (radius === undefined) {
+      radius = Math.max(OFFSCREEN_DEFAULT_RADIUS, ask(entity) ?? 0);
+      asked.set(entity, radius);
+    }
+    return radius;
+  }
+
+  /**
+   * Where `entity` is, for the distance and off-screen tests: its group's
+   * position, or, for a class that leaves the group at the origin and poses
+   * a child in world space, the position the server last gave it. Judged by
+   * its group alone, such an entity stood at the world origin: in plain view
+   * anywhere else, it was posed on one frame in
+   * {@link EntitiesOptions.offscreenUpdateInterval}. The answer is a
+   * scratch vector, good until the next call.
+   */
+  private placeOf(entity: Entity): Vector3 {
+    const own = entity.position;
+    if (own.x !== 0 || own.y !== 0 || own.z !== 0) return own;
+    const replicated = (entity.metadata as MutableMetadata | null)?.position;
+    if (!Array.isArray(replicated)) return own;
+    const [x, y, z] = replicated;
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      typeof z !== "number"
+    ) {
+      return own;
+    }
+    return this.view.place.set(x, y, z);
+  }
+
+  /**
+   * Whether `entity` sits out this frame: off screen, away from the camera,
+   * and not on its turn of {@link EntitiesOptions.offscreenUpdateInterval}.
+   */
+  private skipsOffscreen(entity: Entity, cameraPos: Vector3): boolean {
+    const interval =
+      entity.offscreenUpdateInterval ?? this.options.offscreenUpdateInterval;
+    if (interval <= 1) return false;
+    const view = this.view;
+    let phase = view.phases.get(entity);
+    if (phase === undefined) {
+      phase = view.nextPhase++;
+      view.phases.set(entity, phase);
+    }
+    if ((view.frame + phase) % interval === 0) {
+      // A body that grew or changed since its last turn is bounded anew.
+      this.boundOf(entity, true);
+      return false;
+    }
+    const radius = this.boundOf(entity, false);
+    // Near is measured to the body, not its middle: a long one counts as
+    // close while any of it is.
+    const near =
+      OFFSCREEN_NEAR_DISTANCE + Math.max(0, radius - OFFSCREEN_DEFAULT_RADIUS);
+    const place = this.placeOf(entity);
+    if (place.distanceToSquared(cameraPos) < near * near) {
+      return false;
+    }
+    view.sphere.center.copy(place);
+    view.sphere.radius = radius + OFFSCREEN_MARGIN;
+    return !view.frustum.intersectsSphere(view.sphere);
+  }
+
+  update = (cameraPos?: Vector3, renderDistance?: number, camera?: Camera) => {
     const nowSeconds = performance.now() / 1000;
     for (const id of this.liveness.collectStale(nowSeconds)) {
       const object = this.map.get(id);
@@ -529,10 +947,25 @@ export class Entities extends Group implements NetIntercept {
     const renderDistSq =
       cameraPos && renderDistance ? renderDistance * renderDistance : 0;
 
+    const view = this.view;
+    view.frame += 1;
+    const isViewKnown = camera !== undefined && cameraPos !== undefined;
+    if (isViewKnown) {
+      view.matrix.multiplyMatrices(
+        camera.projectionMatrix,
+        camera.matrixWorldInverse,
+      );
+      view.frustum.setFromProjectionMatrix(
+        view.matrix,
+        camera.coordinateSystem,
+        camera.reversedDepth,
+      );
+    }
+
     this.map.forEach((entity) => {
       if (renderDistSq > 0 && cameraPos && entity.setHidden) {
         const isTooFar =
-          entity.position.distanceToSquared(cameraPos) > renderDistSq;
+          this.placeOf(entity).distanceToSquared(cameraPos) > renderDistSq;
         entity.setHidden(isTooFar);
         if (isTooFar) {
           // Keep tracking the server position while invisible so the entity
@@ -553,6 +986,7 @@ export class Entities extends Group implements NetIntercept {
         return;
       }
 
+      if (isViewKnown && this.skipsOffscreen(entity, cameraPos)) return;
       entity.update?.();
     });
   };
@@ -563,10 +997,82 @@ export class Entities extends Group implements NetIntercept {
     });
   };
 
+  /**
+   * Keep an entity's replicated colliders (its `colliders` metadata, boxes
+   * relative to its position) in the physics engine, placed at its
+   * replicated position. Only a changed position or set of boxes moves
+   * them; a box the engine would refuse is left out, and said so once per
+   * entity type.
+   */
+  private syncColliders = (
+    object: Entity,
+    metadata: MutableMetadata | null | undefined,
+  ) => {
+    const { physics } = this.options;
+    if (!physics) return;
+
+    const id = object.entId;
+    const existing = this.colliders.get(id);
+    const boxes = metadata?.colliders;
+    const position = metadata?.position;
+    if (!Array.isArray(boxes) || boxes.length === 0 || !isCoords3(position)) {
+      this.dropColliders(id);
+      return;
+    }
+
+    if (
+      existing &&
+      existing.position.every((v, i) => v === position[i]) &&
+      isSameColliderBoxes(existing.boxes, boxes)
+    ) {
+      return;
+    }
+
+    const aabbs: AABB[] = [];
+    for (const box of boxes) {
+      const aabb = placeColliderBox(box, position);
+      if (aabb) {
+        aabbs.push(aabb);
+      } else {
+        this.reportMalformedColliderBox(object.entType, box);
+      }
+    }
+
+    if (existing) {
+      physics.updateCollider(existing.collider, aabbs);
+      existing.position = [...position];
+      existing.boxes = boxes;
+    } else {
+      this.colliders.set(id, {
+        collider: physics.addCollider(aabbs),
+        position: [...position],
+        boxes,
+      });
+    }
+  };
+
+  private dropColliders = (id: string) => {
+    const existing = this.colliders.get(id);
+    if (!existing) return;
+    this.options.physics?.removeCollider(existing.collider);
+    this.colliders.delete(id);
+  };
+
+  private reportMalformedColliderBox = (entityType: string, box: JsonValue) => {
+    if (this.malformedColliderTypes.has(entityType)) return;
+    this.malformedColliderTypes.add(entityType);
+    console.warn(
+      `[entities] Entity type "${entityType}" replicated the collider box ${JSON.stringify(box)}, ` +
+        `which is not [minX, minY, minZ, maxX, maxY, maxZ] with finite bounds and min < max on every axis; ` +
+        `it is left out. Further bad boxes for this type are not reported.`,
+    );
+  };
+
   private releaseEntity = (object: Entity, metadata: Entity["metadata"]) => {
     this.map.delete(object.entId);
     this.liveness.forget(object.entId);
     this.lastMotionApplyMs.delete(object.entId);
+    this.dropColliders(object.entId);
     // lastAppliedTick is kept for now: it is what blocks an out-of-order
     // state frame from resurrecting the released entity. It expires after
     // `releasedTickRetentionSeconds` (see forgetExpiredWatermarks) and is
@@ -580,6 +1086,15 @@ export class Entities extends Group implements NetIntercept {
 
     object.parent?.remove(object);
     object.onDelete?.(metadata);
+    // Whatever the entity's own cleanup did, nothing under it is drawn
+    // again: its labels are freed, and the renderer is told to let go of
+    // every drawable (meshes on shared materials no one disposes, a name
+    // tag drawn once): otherwise each entity that ever walked out of range
+    // stayed alive behind its render objects.
+    object.traverse((child) => {
+      if (child instanceof SpriteText) child.dispose();
+    });
+    releaseObject(object);
   };
 
   /**
@@ -594,6 +1109,7 @@ export class Entities extends Group implements NetIntercept {
       if (releasedAt > cutoff) break;
       this.releasedAt.delete(id);
       this.lastAppliedTick.delete(id);
+      this.lastStateTick.delete(id);
     }
   };
 
@@ -602,6 +1118,7 @@ export class Entities extends Group implements NetIntercept {
       this.releaseEntity(object, object.metadata);
     }
     this.lastAppliedTick.clear();
+    this.lastStateTick.clear();
     this.releasedAt.clear();
   };
 
@@ -633,6 +1150,25 @@ export class Entities extends Group implements NetIntercept {
     }
     const lastTick = this.lastAppliedTick.get(id);
     return lastTick !== undefined && messageTick <= lastTick;
+  };
+
+  private isStaleState = (id: string, messageTick: number) => {
+    if (messageTick <= 0) {
+      return false;
+    }
+    const lastTick = this.lastStateTick.get(id);
+    return lastTick !== undefined && messageTick <= lastTick;
+  };
+
+  /** Monotonic, like `noteAppliedTick`. */
+  private noteStateTick = (id: string, messageTick: number) => {
+    if (messageTick <= 0) {
+      return;
+    }
+    const lastTick = this.lastStateTick.get(id);
+    if (lastTick === undefined || messageTick > lastTick) {
+      this.lastStateTick.set(id, messageTick);
+    }
   };
 
   private noteAppliedTick = (id: string, messageTick: number) => {

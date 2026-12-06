@@ -14,18 +14,24 @@ import {
   Quaternion,
   Vector3,
   Vector4,
-} from "three";
+} from "three/webgpu";
 
 import {
-  EntityShadowUniforms,
-  ShaderLightingUniforms,
-  updateEntityShadowUniforms,
+  createEntityShadowBody,
+  type EntityShadowBody,
 } from "../core/world/entity-shadow-uniforms";
-import { AnimationUtils, MathUtils as VoxMathUtils } from "../utils";
+import {
+  AnimationUtils,
+  MathUtils as VoxMathUtils,
+  releaseObject,
+} from "../utils";
 
 import { BoxLayer, CanvasBox, CanvasBoxOptions } from "./canvas-box";
+import { frameNow, frameStep } from "./frame-clock";
+import { HeadLedBody, HeadLedBodyOptions } from "./head-led-body";
 import { NameTag, NameTagOptions } from "./nametag";
 import { SpriteText } from "./sprite-text";
+import { WalkSway } from "./walk-sway";
 
 const CHARACTER_SCALE = 0.9;
 
@@ -38,6 +44,16 @@ const HELD_OBJECT_NAME = "armObject";
 const LERP_REFERENCE_FPS = 60;
 
 const identityQuaternion = new Quaternion();
+// Forward is the character's local -z; a positive roll about +z leans the
+// top of the body toward its left (-x).
+const walkSwayAxis = new Vector3(0, 0, 1);
+/**
+ * The tip of the hips toward the planted foot at full stride, in radians.
+ * About a degree: at a walk's step rate anything larger reads as a hobble.
+ */
+const WALK_SWAY_ROLL = 0.02;
+/** The dip at the widest point of a stride, as a share of leg height. */
+const WALK_SWAY_DIP = 0.035;
 const headBodyInverse = new Quaternion();
 const ridePivotScratch = new Vector3();
 const shadowBoundsCenter = new Vector3();
@@ -206,6 +222,14 @@ export type CharacterOptions = {
   walkingSpeed?: number;
 
   /**
+   * How much the body shifts its weight from foot to foot as it walks: a
+   * small roll over the planted foot and a dip as the feet pass their
+   * widest, read off the legs so it follows any gait. `1` is a natural walk,
+   * `0` turns it off. Defaults to `1`.
+   */
+  walkSway?: number;
+
+  /**
    * The speed at which the arms stroke when the character is swimming. Defaults to `1.8`.
    */
   swimmingSpeed?: number;
@@ -238,6 +262,24 @@ export type CharacterOptions = {
   swimExitLerp?: number;
 
   nameTagOptions?: Partial<NameTagOptions>;
+
+  /**
+   * Let the head lead the body ({@link HeadLedBody}): a standing body holds
+   * its heading while the look stays within `reach` of it, and a walking
+   * body faces where it travels, so a watcher turns its head before it
+   * turns its body. Off by default: head and body share every direction.
+   */
+  headLedBody?: HeadLedBodyOptions;
+
+  /**
+   * Whether the boxes get the default colours (`paintDefaultColors`) as they
+   * are built. Defaults to `true`. A character that is repainted right away,
+   * or whose boxes only stand as the frame of a mesh drawn in their place,
+   * passes `false`: painting gives each face canvas a 2D context, and the
+   * browser finalizes contexts one by one when the character is collected
+   * (a crowd streaming in and out cost whole-second garbage collections).
+   */
+  isPaintedOnBuild?: boolean;
 
   /**
    * Parameters to create the character's head.
@@ -283,6 +325,7 @@ export type CharacterOptions = {
 export const defaultCharacterOptions: CharacterOptions = {
   swingLerp: 0.8,
   walkingSpeed: 1.4,
+  walkSway: 1,
   swimmingSpeed: 1.8,
   positionLerp: 0.7,
   rotationLerp: 0.2,
@@ -463,6 +506,11 @@ export class Character extends Group {
 
   private _swimBodyDirection = new Quaternion();
 
+  private _headLed: HeadLedBody | null = null;
+
+  /** The yaw of the last horizontal direction `set` streamed. */
+  private _lookYaw: number | null = null;
+
   /**
    * The new head direction of the character. This is used to lerp the character's head rotation.
    */
@@ -480,6 +528,12 @@ export class Character extends Group {
   private _isSwimming = false;
 
   private _swimBlend = 0;
+
+  private _walkSway = new WalkSway();
+  private _walkSwayRoll = new Quaternion();
+  private _walkSwayBodyShift = new Vector3();
+  private _walkSwayHeadShift = new Vector3();
+  private _isWalkSwayApplied = false;
 
   private _swimCycle = 0;
 
@@ -506,14 +560,21 @@ export class Character extends Group {
   public readonly rideOffset = new Vector3();
 
   /**
-   * The body's bounding sphere in world space (centre xyz, radius w). Every
-   * part's entity shadow uniforms read it as `uShadowSelfBounds`, so no face
-   * is shaded by the body it belongs to while anything beyond the body
-   * still shades it. Kept current by {@link update} and
-   * {@link updateShadowUniforms}; {@link bindShadowSelfBounds} shares it
-   * with an accessory's uniforms.
+   * The body's bounding sphere in world space (centre xyz, radius w): the
+   * bounds of {@link shadowBody}, so no face is shaded by the body it
+   * belongs to while anything beyond the body still shades it. Kept current
+   * by {@link update}.
    */
   public readonly shadowSelfBounds = new Vector4();
+
+  /**
+   * The body every part is shaded as part of. An accessory with a shadowed
+   * material of its own (armour, a hat) points its material at it too
+   * (`setShadowBody`), so it is shaded like the body it is worn on.
+   */
+  public readonly shadowBody: EntityShadowBody = createEntityShadowBody(
+    this.shadowSelfBounds,
+  );
 
   /**
    * How far the farthest mesh under the parts reaches from the centre of
@@ -599,9 +660,7 @@ export class Character extends Group {
     }
 
     for (const part of this.shadowParts()) {
-      for (const layer of part.boxLayers) {
-        this.bindShadowSelfBounds(layer.shadowUniforms);
-      }
+      part.setShadowBody(this.shadowBody);
     }
     this.refreshShadowSelfBounds();
 
@@ -630,11 +689,12 @@ export class Character extends Group {
    */
   update() {
     // Normalize the delta
-    this.timer.update();
-    const delta = Math.min(0.1, this.timer.getDelta());
+    this.timer.update(frameNow());
+    const delta = frameStep(this.timer.getDelta(), 0.1);
 
     this.mixer.update(delta);
     this.calculateDelta();
+    this.liftWalkSway(delta);
 
     // A mounted rider stays seated even when the water would put their own
     // body into the prone swim pose; the mount owns the attitude.
@@ -654,11 +714,15 @@ export class Character extends Group {
       this.playLegsWalkingAnimation();
     }
 
+    this.leadBodyWithHead(delta);
     this.lerpAll(delta);
+    this.layWalkSway();
     this.refreshShadowSelfBounds();
   }
 
   snapToTarget() {
+    this.liftWalkSway(0);
+    this._walkSway.reset();
     this.position.copy(this.newPosition);
     this.rideOffset.set(0, 0, 0);
     this._rideSeatDisplacement.set(0, 0, 0);
@@ -709,9 +773,44 @@ export class Character extends Group {
     );
 
     if (dx !== 0 || dz !== 0) {
+      if (this.options.headLedBody) {
+        this._lookYaw = Math.atan2(dx, dz);
+        if (!this._headLed) {
+          this._headLed = new HeadLedBody(this.options.headLedBody);
+          this._headLed.snap(this._lookYaw);
+          this.newBodyDirection.copy(
+            VoxMathUtils.directionToQuaternion(dx, 0, dz),
+          );
+        }
+        return;
+      }
       this.newBodyDirection.copy(VoxMathUtils.directionToQuaternion(dx, 0, dz));
     }
   }
+
+  /**
+   * Under `headLedBody`, turn the body to face the look now (it slerps
+   * there), as a body squares up to strike. Does nothing otherwise.
+   */
+  squareBodyToLook = () => {
+    if (this._headLed && this._lookYaw !== null)
+      this._headLed.snap(this._lookYaw);
+  };
+
+  /** Turn the body after its look (`headLedBody`), ahead of the slerp. */
+  private leadBodyWithHead = (delta: number) => {
+    const lead = this._headLed;
+    if (!lead || this._lookYaw === null) return;
+    const yaw = lead.update(
+      this._lookYaw,
+      this.newPosition.x,
+      this.newPosition.z,
+      delta,
+    );
+    this.newBodyDirection.copy(
+      VoxMathUtils.directionToQuaternion(Math.sin(yaw), 0, Math.cos(yaw)),
+    );
+  };
 
   /**
    * Change the content of the user's nametag. If the nametag is empty, nothing will be rendered.
@@ -787,26 +886,6 @@ export class Character extends Group {
 
   get armColor(): string | Color {
     return this.options.arms.color;
-  }
-
-  updateShadowUniforms(lightingUniforms: ShaderLightingUniforms): void {
-    if (!this.options.receiveShadows) return;
-
-    this.refreshShadowSelfBounds();
-    for (const part of this.shadowParts()) {
-      if (part?.shadowUniforms) {
-        updateEntityShadowUniforms(part.shadowUniforms, lightingUniforms);
-      }
-    }
-  }
-
-  /**
-   * Have `uniforms` read this body's {@link shadowSelfBounds}: for an
-   * accessory with a shadowed material of its own (armour, a hat), so it is
-   * shaded like the body it is worn on.
-   */
-  bindShadowSelfBounds(uniforms: EntityShadowUniforms | null | undefined) {
-    if (uniforms) uniforms.uShadowSelfBounds.value = this.shadowSelfBounds;
   }
 
   /**
@@ -905,6 +984,18 @@ export class Character extends Group {
 
   get legColor(): string | Color {
     return this.options.legs.color;
+  }
+
+  /** Paint every box its colour from the options (see `isPaintedOnBuild`). */
+  paintDefaultColors() {
+    const { head, body, arms, legs } = this.options;
+    this.head.paint("all", new Color(head.color));
+    this.head.paint("front", new Color(head.faceColor));
+    this.body.paint("all", new Color(body.color));
+    this.leftArm.paint("all", new Color(arms.color));
+    this.rightArm.paint("all", new Color(arms.color));
+    this.leftLeg.paint("all", new Color(legs.color));
+    this.rightLeg.paint("all", new Color(legs.color));
   }
 
   set headColor(color: string | Color) {
@@ -1010,7 +1101,6 @@ export class Character extends Group {
       ...defaultHeadOptions,
       ...(this.options.head ? this.options.head : {}),
       receiveShadows,
-      underwaterFog: true,
       ...merged,
     });
 
@@ -1018,7 +1108,6 @@ export class Character extends Group {
       ...defaultBodyOptions,
       ...(this.options.body ? this.options.body : {}),
       receiveShadows,
-      underwaterFog: true,
       ...merged,
     });
 
@@ -1026,7 +1115,6 @@ export class Character extends Group {
       ...defaultArmsOptions,
       ...(this.options.arms ? this.options.arms : {}),
       receiveShadows,
-      underwaterFog: true,
       ...merged,
     });
 
@@ -1034,7 +1122,6 @@ export class Character extends Group {
       ...defaultArmsOptions,
       ...(this.options.arms ? this.options.arms : {}),
       receiveShadows,
-      underwaterFog: true,
       ...merged,
     });
 
@@ -1042,7 +1129,6 @@ export class Character extends Group {
       ...defaultLegsOptions,
       ...(this.options.legs ? this.options.legs : {}),
       receiveShadows,
-      underwaterFog: true,
       ...merged,
     });
 
@@ -1050,7 +1136,6 @@ export class Character extends Group {
       ...defaultLegsOptions,
       ...(this.options.legs ? this.options.legs : {}),
       receiveShadows,
-      underwaterFog: true,
       ...merged,
     });
 
@@ -1110,14 +1195,6 @@ export class Character extends Group {
       this.rightLegGroup.position.x += this.options.legs.betweenLegsGap / 2;
     }
 
-    head.paint("all", new Color(this.options.head.color));
-    head.paint("front", new Color(this.options.head.faceColor));
-    body.paint("all", new Color(this.options.body.color));
-    leftArm.paint("all", new Color(this.options.arms.color));
-    rightArm.paint("all", new Color(this.options.arms.color));
-    leftLeg.paint("all", new Color(this.options.legs.color));
-    rightLeg.paint("all", new Color(this.options.legs.color));
-
     this.add(this.headGroup, this.bodyGroup);
 
     this.bodyGroup.add(
@@ -1139,6 +1216,8 @@ export class Character extends Group {
     this.rightArm = rightArm;
     this.leftLeg = leftLeg;
     this.rightLeg = rightLeg;
+
+    if (this.options.isPaintedOnBuild !== false) this.paintDefaultColors();
   };
 
   /**
@@ -1282,6 +1361,56 @@ export class Character extends Group {
   };
 
   /**
+   * Take last frame's weight shift back off the body, so the lerps below run
+   * on the engine's own state, and read the stride the legs ended that frame
+   * in (whoever posed them).
+   */
+  private liftWalkSway = (delta: number) => {
+    if (this._isWalkSwayApplied) {
+      this.bodyGroup.quaternion.multiply(this._walkSwayRoll.invert());
+      this.bodyGroup.position.sub(this._walkSwayBodyShift);
+      this.headGroup.position.sub(this._walkSwayHeadShift);
+      this._isWalkSwayApplied = false;
+    }
+
+    const isUpright =
+      !this._isSitting &&
+      !this._isRideAttitudeActive &&
+      this._swimBlend < 0.001;
+    const stride = isUpright
+      ? (this.rightLegGroup.rotation.x - this.leftLegGroup.rotation.x) / 2
+      : 0;
+    this._walkSway.update(stride, delta);
+  };
+
+  /**
+   * Lay this frame's weight shift over the settled pose: the body tips a
+   * touch at the hips and dips with the stride, staying over its feet, and
+   * the head goes along level.
+   */
+  private layWalkSway = () => {
+    const strength = this.options.walkSway ?? 0;
+    const roll = this._walkSway.roll * WALK_SWAY_ROLL * strength;
+    const dip = this._walkSway.dip * WALK_SWAY_DIP * strength;
+    if (Math.abs(roll) < 1e-4 && dip < 1e-4) return;
+
+    const legHeight = this.leftLeg.height;
+    const lean = Math.sin(roll);
+    const drop = -dip * legHeight;
+
+    this._walkSwayBodyShift.set(0, drop, 0);
+    this._walkSwayHeadShift
+      .set(-this.body.height * lean, drop, 0)
+      .applyQuaternion(this.bodyGroup.quaternion);
+    this._walkSwayRoll.setFromAxisAngle(walkSwayAxis, roll);
+
+    this.bodyGroup.quaternion.multiply(this._walkSwayRoll);
+    this.bodyGroup.position.add(this._walkSwayBodyShift);
+    this.headGroup.position.add(this._walkSwayHeadShift);
+    this._isWalkSwayApplied = true;
+  };
+
+  /**
    * Play the walking animation for the character, in other words the arm movements.
    */
   private playArmsWalkingAnimation = () => {
@@ -1422,13 +1551,18 @@ export class Character extends Group {
    * Free the GPU resources this character owns: every canvas box layer
    * under it (its six body parts and any hat, cape or extra hung on them)
    * and every sprite label (the nametag, a speech bubble). Objects held in
-   * the hands are left alone: they are usually clones of cached block
-   * meshes that share geometry and materials with the rest of the world.
+   * the hands keep their resources: they are usually clones of cached block
+   * meshes that share geometry and materials with the rest of the world
+   * (only the renderer's state for them is released).
    * Call once, after the character has left the scene for good.
    */
   dispose() {
     const visit = (object: Object3D) => {
-      if (object.name === HELD_OBJECT_NAME) return;
+      if (object.name === HELD_OBJECT_NAME) {
+        // Not its to free, but the renderer must let it go.
+        releaseObject(object);
+        return;
+      }
       if (object instanceof BoxLayer || object instanceof SpriteText) {
         object.dispose();
       }
@@ -1456,6 +1590,9 @@ export class Character extends Group {
     const existingObject = armGroup.getObjectByName(objectName);
     if (existingObject) {
       armGroup.remove(existingObject);
+      // It shares cached materials, so nothing else would free the
+      // renderer's state for it.
+      releaseObject(existingObject);
     }
 
     if (object) {

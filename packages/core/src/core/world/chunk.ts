@@ -1,10 +1,33 @@
 import { ChunkProtocol } from "@voxelize/protocol";
-import { Group, Mesh } from "three";
+import { Group, Mesh } from "three/webgpu";
 
 import { ChunkSharedPool } from "../../libs/chunk-shared-pool";
 import { Coords2 } from "../../types";
+import { releaseObject } from "../../utils/three-utils";
 
 import { RawChunk, RawChunkOptions } from "./raw-chunk";
+
+/**
+ * Let a chunk mesh go for good: its geometry freed, it taken out of the
+ * scene, and the renderer told the mesh itself is gone.
+ *
+ * three's WebGPU renderer keeps a render object (bindings, pipeline state,
+ * node uniforms, a listener on the material) for every mesh it has drawn,
+ * in a set it only empties when the mesh, its material or its lights fire
+ * `dispose`. Disposing the geometry alone leaves the render object, and
+ * through it the mesh and its geometry, alive for as long as the page.
+ * Chunk materials are the world's shared block materials and must not be
+ * disposed (see {@link Chunk.dispose}), so the mesh's own `dispose` event is
+ * what frees it. Without it every chunk mesh ever built stayed in memory:
+ * walking leaked about 10 MB a minute, a long teleport tour 75 MB a lap.
+ */
+export function releaseChunkMesh(mesh: Mesh): void {
+  mesh.geometry?.dispose();
+  mesh.removeFromParent();
+  // Its children too: the layers drawn off it (a window's lifted pane, a
+  // see-through layer) share its buffers and go with it.
+  releaseObject(mesh);
+}
 
 /**
  * A container whose contents never move once they are in it. It skips the
@@ -33,6 +56,12 @@ export class StaticGroup extends Group {
 
 export class Chunk extends RawChunk {
   public biomeTints: Uint8Array | undefined;
+  /**
+   * The regional water look at the chunk's four corners, x-fast RGBA: the
+   * colour premultiplied by the amount in the alpha byte. Undefined where
+   * the server sent none (plain water).
+   */
+  public waterTints: Uint8Array | undefined;
   public meshes = new Map<number, Mesh[]>();
 
   public added = false;
@@ -79,6 +108,7 @@ export class Chunk extends RawChunk {
     const { voxels, lights } = data;
 
     if (data.biomeTints?.length === 12) this.biomeTints = data.biomeTints;
+    if (data.waterTints?.length === 16) this.waterTints = data.waterTints;
 
     if (lights && lights.byteLength) this.lights.data = lights;
     if (voxels && voxels.byteLength) this.voxels.data = voxels;
@@ -100,11 +130,7 @@ export class Chunk extends RawChunk {
         // fluid shader while only water was on screen — recompiled and
         // relinked it from source: a hitch on every chunk unload, paid
         // most often exactly where chunks churn fastest, out at sea.
-        subMesh.geometry?.dispose();
-
-        if (subMesh.parent) {
-          subMesh.parent.remove(subMesh);
-        }
+        releaseChunkMesh(subMesh);
       });
     });
     this.meshes.clear();
@@ -112,5 +138,6 @@ export class Chunk extends RawChunk {
     this.voxels.data = new Uint32Array(0);
     this.lights.data = new Uint32Array(0);
     this.biomeTints = undefined;
+    this.waterTints = undefined;
   }
 }

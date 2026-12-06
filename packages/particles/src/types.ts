@@ -1,5 +1,5 @@
 import type { Engine } from "@voxelize/physics-engine";
-import type { ColorRepresentation, Object3D, Texture } from "three";
+import type { ColorRepresentation, Object3D, Texture } from "three/webgpu";
 
 /**
  * What this engine needs from a Voxelize world, spelled out structurally so
@@ -112,6 +112,13 @@ export type ParticleTexture = {
   region: UVRegion;
   /** Portion of the region one particle samples; 1 is the whole face. */
   patchFraction: number;
+  /**
+   * Whole regions to choose between: each particle takes one at random (the
+   * spawn's seeded source when it has one) in place of `region`, so a puff
+   * drawn three ways comes out as three different puffs. A spawn that names
+   * its own `textureRegion` still wins.
+   */
+  variants?: readonly UVRegion[];
 };
 
 /**
@@ -278,15 +285,6 @@ export interface ParticleSystemOptions {
    */
   bloomExemptLayer: number;
   /**
-   * Draw double-sided quads in one pass (true), or let three draw every
-   * transparent double-sided layer twice, back faces then front faces
-   * (false). The two-pass trick orders a closed shape's own faces; a flat
-   * quad cannot cover itself, so for quads it only doubles the draw calls
-   * and makes three rebuild each layer's program parameters twice a frame,
-   * idle layers included (a material update per pass).
-   */
-  isQuadSinglePass: boolean;
-  /**
    * The render order of every soft (non-depth-writing) layer. Each soft
    * layer's two meshes also name their medium (`TRANSPARENT_MEDIUM_KEY`),
    * and a host whose transparent sort reads it (`@voxelize/core`'s does)
@@ -299,4 +297,11 @@ export interface ParticleSystemOptions {
    * themselves and keep 0.
    */
   softLayerRenderOrder: number;
+  /**
+   * Milliseconds a frame that colliding particles
+   * ({@link ParticleConfig.physics}) may spend in the physics engine, all
+   * layers together. Past it the oldest of them end early, so a storm of
+   * rubble costs a bounded piece of every frame. Defaults to `1.5`.
+   */
+  physicsBudgetMs: number;
 }

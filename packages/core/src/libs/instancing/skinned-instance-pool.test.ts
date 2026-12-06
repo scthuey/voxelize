@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 
-import * as THREE from "three";
+import * as THREE from "three/webgpu";
 import { describe, it } from "vitest";
 
 import { defineSkinnedFamily } from "./define-skinned-family";
+import { InstancedEntity } from "./instanced-entity";
 import {
   ownedTextureSource,
   SkinnedFamilyConfig,
@@ -117,6 +118,32 @@ describe("SkinnedInstancePool", () => {
     pool.dispose();
   });
 
+  it("measures how far a body reaches, at the scale of the root it was given", () => {
+    const pool = new SkinnedInstancePool(testConfig(), 2);
+    // The head's far top corner: (0.15, 0.95, 0.65).
+    const reach = Math.hypot(0.15, 0.95, 0.65);
+    assert.ok(Math.abs((pool.getRigInfo("a")?.reach ?? 0) - reach) < 1e-6);
+
+    const slot = pool.allocate("a");
+    const root = new THREE.Matrix4().compose(
+      new THREE.Vector3(40, 3, -12),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(0.4, 1.1, -0.2)),
+      new THREE.Vector3(3, 3, 3),
+    );
+    pool.setInstanceMatrix(slot, root);
+    assert.ok(Math.abs(pool.getInstanceReach(slot) - reach * 3) < 1e-4);
+
+    pool.setInstanceMatrix(slot, new THREE.Matrix4().makeScale(0, 0, 0));
+    assert.equal(
+      pool.getInstanceReach(slot),
+      0,
+      "a hidden body reaches nowhere",
+    );
+    pool.free(slot);
+    assert.equal(pool.getInstanceReach(slot), 0, "a freed slot draws nothing");
+    pool.dispose();
+  });
+
   it("seeds and toggles the emissive attribute", () => {
     const pool = new SkinnedInstancePool(
       testConfig({ emissive: (variant) => (variant === "a" ? 1 : 0) }),
@@ -128,6 +155,84 @@ describe("SkinnedInstancePool", () => {
     assert.equal(attr.getX(0), 1);
     pool.setEmissive(slot, 0);
     assert.equal(attr.getX(0), 0);
+    pool.dispose();
+  });
+
+  it("tints one individual and hands the next body in its slot the paint", () => {
+    const pool = new SkinnedInstancePool(testConfig(), 2);
+    const first = pool.allocate("a");
+    pool.allocate("a");
+    const tint = pool.listVariantMeshes().get("a")!.geometry.getAttribute("instanceTint");
+    assert.deepEqual(readTint(tint, 0), [1, 1, 1], "the paint as baked by default");
+    assert.deepEqual(readTint(tint, 1), [1, 1, 1]);
+
+    pool.setInstanceTint(first, 0.75, 0.5, 0.25);
+    assert.deepEqual(readTint(tint, 0), [0.75, 0.5, 0.25]);
+    assert.deepEqual(readTint(tint, 1), [1, 1, 1], "only that individual");
+
+    pool.free(first);
+    assert.deepEqual(readTint(tint, 0), [1, 1, 1], "a freed slot forgets it");
+    pool.allocate("a");
+    assert.deepEqual(readTint(tint, 0), [1, 1, 1], "the next animal there is its own");
+    pool.dispose();
+  });
+});
+
+function readTint(
+  attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttribute,
+  index: number,
+): number[] {
+  return [attribute.getX(index), attribute.getY(index), attribute.getZ(index)];
+}
+
+describe("InstancedEntity", () => {
+  class Probe extends InstancedEntity<
+    { position: [number, number, number]; size?: number; variant?: string },
+    "a" | "b"
+  > {
+    tint: readonly [number, number, number] | null = null;
+    protected animate(): void {}
+    protected instanceTint() {
+      return this.tint;
+    }
+  }
+
+  it("wears its own tint in every slot it takes", () => {
+    const pool = new SkinnedInstancePool(testConfig(), 2);
+    const probe = new Probe("p", pool);
+    probe.tint = [0.75, 0.5, 0.25];
+    probe.onCreate({ position: [0, 0, 0], variant: "a" });
+    const tintOf = (variant: string) =>
+      pool.listVariantMeshes().get(variant)!.geometry.getAttribute("instanceTint");
+    assert.deepEqual(readTint(tintOf("a"), 0), [0.75, 0.5, 0.25]);
+
+    // A variant change moves the body to another pool; the tint goes with it.
+    probe.onUpdate({ position: [0, 0, 0], variant: "b" });
+    assert.deepEqual(readTint(tintOf("b"), 0), [0.75, 0.5, 0.25]);
+    assert.deepEqual(readTint(tintOf("a"), 0), [1, 1, 1]);
+    probe.onDelete();
+    assert.deepEqual(readTint(tintOf("b"), 0), [1, 1, 1]);
+    pool.dispose();
+  });
+
+  it("bounds itself for the off-screen test by its body at its size", () => {
+    const pool = new SkinnedInstancePool(testConfig(), 2);
+    const reach = Math.hypot(0.15, 0.95, 0.65);
+    const probe = new Probe("p", pool);
+    assert.equal(probe.offscreenRadius, undefined, "no body, no bound");
+
+    probe.onCreate({ position: [10, 0, 10], size: 6 });
+    assert.ok(Math.abs((probe.offscreenRadius ?? 0) - reach * 6) < 1e-6);
+
+    probe.onUpdate({ position: [10, 0, 10], size: 9 });
+    assert.ok(Math.abs((probe.offscreenRadius ?? 0) - reach * 9) < 1e-6);
+
+    // A small body keeps the default: its shadow and name still need room.
+    probe.onUpdate({ position: [10, 0, 10], size: 1 });
+    assert.equal(probe.offscreenRadius, 2);
+
+    probe.onDelete();
+    assert.equal(probe.offscreenRadius, undefined);
     pool.dispose();
   });
 });

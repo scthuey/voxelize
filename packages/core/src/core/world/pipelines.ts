@@ -495,6 +495,11 @@ interface MeshState {
   inFlightGenerations: Set<number>;
   displayedGeneration: number;
   /**
+   * When the last regular rebuild of it started: a job for a section already
+   * on screen, off the urgent lane. `-Infinity` for none.
+   */
+  rebuildStartedAt: number;
+  /**
    * When each in-flight generation was dispatched, for the leak watchdog.
    * Single-flight dispatch means a generation that never settles blocks the
    * key forever, and every settle path missing a release becomes a chunk
@@ -557,10 +562,26 @@ function keyColumnDistanceSq(key: string, centerX: number, centerZ: number) {
  */
 const REBUILD_QUOTA = 2;
 
+/**
+ * The shortest time between two regular rebuilds of one section that is
+ * already on screen. A stream of changes the player did not make (a forest
+ * burning, water running, a neighbour's light moving) re-dirties its
+ * sections every frame, and each rebuild is a worker job plus an upload of
+ * the whole section on the main thread: started as fast as the workers
+ * freed up, they took every worker and the whole apply budget, and ground
+ * with nothing drawn yet waited behind them. A section rebuilt inside this
+ * window stays dirty and picks up everything that changed meanwhile in one
+ * rebuild when it ends. A section's first mesh and its first rebuild after
+ * a quiet spell start at once, and player edits take the urgent lane.
+ */
+export const REBUILD_COOLDOWN_MS = 200;
+
 export class MeshPipeline {
+  private coolingRebuilds = 0;
   private states = new Map<string, MeshState>();
   private dirty = new Set<string>();
-  private urgentDirty = new Set<string>();
+  /** Urgent keys, each with when it went urgent. */
+  private urgentDirty = new Map<string, number>();
 
   private getOrCreate(key: string): MeshState {
     let state = this.states.get(key);
@@ -573,6 +594,7 @@ export class MeshPipeline {
         generation: 0,
         inFlightGenerations: new Set(),
         displayedGeneration: 0,
+        rebuildStartedAt: -Infinity,
         inFlightStartedAt: new Map(),
       };
       this.states.set(key, state);
@@ -590,14 +612,32 @@ export class MeshPipeline {
     return { cx, cz, level: parseInt(levelStr) };
   }
 
-  onVoxelChange(cx: number, cz: number, level: number, isUrgent = false): void {
+  onVoxelChange(
+    cx: number,
+    cz: number,
+    level: number,
+    isUrgent = false,
+    nowMs: number = performance.now(),
+  ): void {
     const key = MeshPipeline.makeKey(cx, cz, level);
     const state = this.getOrCreate(key);
     state.generation++;
     this.dirty.add(key);
-    if (isUrgent) {
-      this.urgentDirty.add(key);
+    if (isUrgent && !this.urgentDirty.has(key)) {
+      this.urgentDirty.set(key, nowMs);
     }
+  }
+
+  /**
+   * How long the urgent key that has waited longest for a dispatch has
+   * waited; 0 with none waiting.
+   */
+  urgentWaitMs(nowMs: number = performance.now()): number {
+    let oldest = nowMs;
+    for (const [key, since] of this.urgentDirty) {
+      if (since < oldest && this.shouldStartJob(key)) oldest = since;
+    }
+    return nowMs - oldest;
   }
 
   shouldStartJob(key: string): boolean {
@@ -618,6 +658,9 @@ export class MeshPipeline {
     if (!state) return 0;
     state.inFlightGenerations.add(state.generation);
     state.inFlightStartedAt.set(state.generation, nowMs);
+    if (state.displayedGeneration > 0 && !this.urgentDirty.has(key)) {
+      state.rebuildStartedAt = nowMs;
+    }
     this.dirty.delete(key);
     this.urgentDirty.delete(key);
     return state.generation;
@@ -731,7 +774,7 @@ export class MeshPipeline {
    * Without a center the regular lane keeps insertion order.
    */
   getDirtyKeys(center?: Coords2): string[] {
-    const urgentKeys = [...this.urgentDirty].filter((key) =>
+    const urgentKeys = [...this.urgentDirty.keys()].filter((key) =>
       this.shouldStartJob(key),
     );
     const regularKeys = [...this.dirty].filter(
@@ -756,7 +799,9 @@ export class MeshPipeline {
 
   /** Urgent keys a dispatch can start now, in the order they went dirty. */
   urgentDirtyKeys(): string[] {
-    return [...this.urgentDirty].filter((key) => this.shouldStartJob(key));
+    return [...this.urgentDirty.keys()].filter((key) =>
+      this.shouldStartJob(key),
+    );
   }
 
   /**
@@ -766,12 +811,15 @@ export class MeshPipeline {
    * instead of a sort: a
    * flight keeps thousands of sections dirty, and sorting them all for
    * every dispatch cost more than the dispatches did. A regular key
-   * `isReady` turns down is left out (and stays dirty) for this pass.
+   * `isReady` turns down is left out (and stays dirty) for this pass, and so
+   * is a rebuild started under `REBUILD_COOLDOWN_MS` ago
+   * (`hasCoolingRebuilds` then says a later pass has work).
    */
   nearestDirtyKeys(
     center: Coords2,
     limit: number,
     isReady?: (cx: number, cz: number) => boolean,
+    nowMs: number = performance.now(),
   ): string[] {
     const urgentKeys = this.urgentDirtyKeys();
     const [centerX, centerZ] = center;
@@ -782,9 +830,18 @@ export class MeshPipeline {
     const rebuilt: string[] = [];
     const rebuiltDistances: number[] = [];
     const readyColumns = new Map<number, boolean>();
+    this.coolingRebuilds = 0;
     for (const key of this.dirty) {
       if (this.urgentDirty.has(key)) continue;
       const isFresh = !this.hasDisplayed(key);
+      if (
+        !isFresh &&
+        nowMs - (this.states.get(key)?.rebuildStartedAt ?? -Infinity) <
+          REBUILD_COOLDOWN_MS
+      ) {
+        if (this.shouldStartJob(key)) this.coolingRebuilds += 1;
+        continue;
+      }
       const keys = isFresh ? fresh : rebuilt;
       const distances = isFresh ? freshDistances : rebuiltDistances;
       const distance = keyColumnDistanceSq(key, centerX, centerZ);
@@ -836,8 +893,17 @@ export class MeshPipeline {
     return [...urgentKeys, ...ordered];
   }
 
+  /**
+   * Whether the last `nearestDirtyKeys` pass left out a rebuild only
+   * because it was started too recently: nothing else will announce the
+   * end of its wait, so the caller looks again next frame.
+   */
+  get hasCoolingRebuilds(): boolean {
+    return this.coolingRebuilds > 0;
+  }
+
   hasDirtyChunks(): boolean {
-    for (const key of this.urgentDirty) {
+    for (const key of this.urgentDirty.keys()) {
       if (this.shouldStartJob(key)) return true;
     }
     for (const key of this.dirty) {

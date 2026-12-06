@@ -21,6 +21,7 @@ mod physics;
 mod profiler;
 mod registry;
 mod replication;
+mod save_worker;
 pub(crate) mod shared_pools;
 mod stats;
 pub mod system_profiler;
@@ -28,6 +29,7 @@ mod systems;
 pub(crate) mod tick_stats;
 mod types;
 mod utils;
+mod voice;
 mod voxels;
 
 use actix::{
@@ -88,12 +90,12 @@ pub use perf_toggles::{perf_toggle, perf_toggles, set_perf_toggle, PerfToggle, P
 pub use physics::*;
 pub use registry::*;
 pub use replication::*;
-pub use stats::*;
-pub use system_profiler::*;
 pub use shared_pools::{
     pool_inflight, run_on_tick_pool, tick_split, PoolInflight, TICK_SPLIT_MIN_BODIES,
     TICK_SPLIT_MIN_SEARCHES,
 };
+pub use stats::*;
+pub use system_profiler::*;
 pub use systems::*;
 pub use tick_stats::{
     get_tick_stats, get_tick_stats_all, thread_cpu_time, Percentiles, TickStatsBrief,
@@ -101,6 +103,7 @@ pub use tick_stats::{
 };
 pub use types::*;
 pub use utils::*;
+pub use voice::*;
 pub use voxels::*;
 
 mod client_events;
@@ -115,18 +118,20 @@ mod accessors;
 mod client_body;
 mod dispatcher;
 mod handles;
+#[cfg(test)]
+mod eviction_tests;
 mod inbound;
 #[cfg(test)]
 mod lag_comp_wiring_tests;
 mod lifecycle;
 #[cfg(test)]
 mod mesher_readiness_tests;
-#[cfg(test)]
-mod unload_readiness_tests;
 mod method_guard;
 mod sessions;
 mod spawning;
 mod sync;
+#[cfg(test)]
+mod unload_readiness_tests;
 
 pub use client_body::*;
 use dispatcher::dispatcher;
@@ -379,6 +384,13 @@ pub struct TransportLeaveRequest {
 #[rtype(result = "()")]
 pub(crate) struct Teardown;
 
+/// Write everything the world persists and reply once it is on disk (see
+/// [`World::save_now`]). Runs on the world thread FIFO after any in-flight
+/// `Tick`, so it saves a whole tick's state, never half of one.
+#[derive(ActixMessage)]
+#[rtype(result = "()")]
+pub(crate) struct SaveNow;
+
 /// Reset a warm pooled world for reuse under a new name (see `Server`
 /// `ResetPolicy::ReuseWarm`). Runs on the world thread FIFO after any in-flight
 /// `Tick`, clearing ECS / inbound state so no state leaks across reuse.
@@ -430,6 +442,7 @@ impl World {
         ecs.register::<ChunkRequestsComp>();
         ecs.register::<ClientFlag>();
         ecs.register::<ClientPreferencesComp>();
+        ecs.register::<CollidersComp>();
         ecs.register::<CollisionsComp>();
         ecs.register::<CurrentChunkComp>();
         ecs.register::<DirectionComp>();
@@ -446,6 +459,7 @@ impl World {
         ecs.register::<RigidBodyComp>();
         ecs.register::<TargetComp>();
         ecs.register::<VoxelComp>();
+        ecs.register::<VoiceStateComp>();
         ecs.register::<DoNotPersistComp>();
 
         ecs.insert(name.to_owned());
@@ -460,6 +474,7 @@ impl World {
             chunks.folder().cloned()
         };
         ecs.insert(BackgroundChunkSaver::new(chunk_folder));
+        ecs.insert(ChunkEviction::default());
         ecs.insert(Stats::new(
             config.saving,
             &config.save_dir,
@@ -482,6 +497,8 @@ impl World {
         ecs.insert(KdTree::new());
         ecs.insert(EncodedMessageQueue::new());
         ecs.insert(ReplicatedStateBuffer::new());
+        ecs.insert(StrandedPeerClaims::default());
+        ecs.insert(VoiceRoom::default());
         ecs.insert(Profiler::new(Duration::from_secs_f64(0.001)));
         ecs.insert(EntityIDs::new());
         ecs.insert(WorldPerfMetrics::new());

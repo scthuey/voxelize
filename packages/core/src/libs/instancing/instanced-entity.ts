@@ -1,6 +1,6 @@
-import * as THREE from "three";
+import * as THREE from "three/webgpu";
 
-import { Entity } from "../../core/entities";
+import { Entity, OFFSCREEN_DEFAULT_RADIUS } from "../../core/entities";
 import type { World } from "../../core/world";
 import type { Coords3 } from "../../types";
 import { dampPosition } from "../motion/damp-position";
@@ -42,8 +42,9 @@ const MAX_STEP_SECONDS = 0.1;
 /**
  * An entity drawn as one slot of a {@link SkinnedInstancePool}. It holds the
  * slot for its lifetime, follows the server's position and facing with
- * damping, writes its instance matrix and voxel light, and calls
- * {@link animate} each frame for the family's bone pose.
+ * damping, writes its instance matrix, voxel light and own tint
+ * ({@link instanceTint}), and calls {@link animate} each frame for the
+ * family's bone pose.
  *
  * A family subclasses it and implements `animate`, posing bones with
  * {@link setBone} (each matrix rotates the bone's boxes about their pivot).
@@ -143,6 +144,15 @@ export abstract class InstancedEntity<
     return 0;
   }
 
+  /**
+   * Whether the body is stepping without travelling (turning on the spot):
+   * `movement` counts it as travel. A family with a stride clock answers
+   * from its `isTurning`.
+   */
+  protected isSteppingInPlace(): boolean {
+    return false;
+  }
+
   onCreate = (data: TData) => {
     this.readCommon(data);
     this.acquireSlot();
@@ -233,7 +243,7 @@ export abstract class InstancedEntity<
     const gap = this.targetPosition.distanceTo(this.position);
     dampPosition(this.position, this.targetPosition, this.positionDamping);
     this.yaw += shortestYawDelta(this.yaw, this.targetYaw) * this.yawDamping;
-    const isMoving = gap > 0.002;
+    const isMoving = gap > 0.002 || this.isSteppingInPlace();
     this.movement +=
       ((isMoving ? 1 : 0) - this.movement) * (isMoving ? 0.08 : 0.05);
   }
@@ -267,6 +277,31 @@ export abstract class InstancedEntity<
     if (color) pool.setInstanceLightColor(this.slot, color.r, color.g, color.b);
   }
 
+  /**
+   * This individual's colouring over its variant's paint, as RGB
+   * multipliers (`SkinnedInstancePool.setInstanceTint`), or null for the
+   * paint as baked. Asked whenever the entity takes a slot (its first frame,
+   * a change of variant or age); a family whose tint changes at another
+   * time calls `applyTint`. Derive it from something every client shares,
+   * such as the entity id, so every player sees the same animal.
+   */
+  protected instanceTint(): readonly [number, number, number] | null {
+    return null;
+  }
+
+  /** Writes `instanceTint` into the slot the entity holds. */
+  protected applyTint(): void {
+    const pool = this.getPool();
+    if (!pool || this.slot === -1) return;
+    const tint = this.instanceTint();
+    pool.setInstanceTint(
+      this.slot,
+      tint?.[0] ?? 1,
+      tint?.[1] ?? 1,
+      tint?.[2] ?? 1,
+    );
+  }
+
   /** Takes a slot for the current variant; a full pool leaves it at -1. */
   protected acquireSlot(): void {
     const pool = this.getPool();
@@ -276,6 +311,8 @@ export abstract class InstancedEntity<
       this.slot === -1
         ? null
         : pool.getRigInfo(this.variant, this.isBaby) ?? null;
+    this.applyTint();
+    this.refreshOffscreenRadius();
   }
 
   protected releaseSlot(): void {
@@ -283,6 +320,7 @@ export abstract class InstancedEntity<
     if (pool && this.slot !== -1) pool.free(this.slot);
     this.slot = -1;
     this.rig = null;
+    this.refreshOffscreenRadius();
   }
 
   /// The mesh lives in the old variant's pool, so a live variant change
@@ -295,8 +333,22 @@ export abstract class InstancedEntity<
     this.refreshLight(true);
   }
 
+  /**
+   * The off-screen bound follows the body: the reach of the slot's variant
+   * at this size, never under the default. A large body is then posed every
+   * frame while only its far end is in view.
+   */
+  private refreshOffscreenRadius(): void {
+    this.offscreenRadius = this.rig
+      ? Math.max(OFFSCREEN_DEFAULT_RADIUS, this.rig.reach * this.size)
+      : undefined;
+  }
+
   private readCommon(data: TData): void {
-    if (data.size !== undefined) this.size = data.size;
+    if (data.size !== undefined && data.size !== this.size) {
+      this.size = data.size;
+      this.refreshOffscreenRadius();
+    }
     if (data.baby !== undefined) this.isBaby = data.baby;
     const variant = this.readVariant(data);
     if (variant !== undefined) this.variant = variant;

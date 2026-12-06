@@ -50,6 +50,15 @@ export type WorldClientOptions = {
   lightJobTimeoutMs: number;
 
   /**
+   * Bytes of chunk copies the light workers may hold at once. A relight
+   * copies every chunk its light can reach, so jobs that would take the
+   * copies in flight past this wait for one to come back; a single job
+   * larger than the whole budget still runs, alone, with a warning.
+   * Defaults to 96 MB.
+   */
+  lightSnapshotBudgetBytes: number;
+
+  /**
    * Milliseconds a mesh worker job may run before its worker is presumed
    * dead and replaced. Defaults to `30000`.
    */
@@ -85,7 +94,16 @@ export type WorldClientOptions = {
   borderSwapHoldMs: number;
 
   /**
-   * Dedicated mesh workers reserved for client-originated voxel edits.
+   * Mesh workers for the world's own chunks, never more than the device has
+   * cores. Each holds the mesher and its copy of the block registry (tens
+   * of megabytes), so a page that loads few chunks, or runs on a device
+   * short of memory, asks for fewer. Defaults to 4.
+   */
+  maxMeshWorkers: number;
+
+  /**
+   * Dedicated mesh workers reserved for client-originated voxel edits,
+   * never more than `maxMeshWorkers`.
    */
   maxUrgentMeshWorkers: number;
 
@@ -409,9 +427,11 @@ export type WorldClientOptions = {
   farTerrainSeamBand: number;
 
   /**
-   * The uniforms to overwrite the default chunk material uniforms. Defaults to `{}`.
+   * Starting values for the chunk shading's numeric uniforms (their nodes
+   * are shared by every material, so they are set, never replaced).
+   * Defaults to `{}`.
    */
-  chunkUniformsOverwrite: Partial<ChunkRenderer["uniforms"]>;
+  chunkUniformValues: Partial<Record<keyof ChunkRenderer["uniforms"], number>>;
 
   /**
    * The threshold to force the server's time to the client's time. Defaults to `0.1`.
@@ -446,11 +466,6 @@ export type WorldClientOptions = {
    * Maximum number of retries for stale light jobs before falling back to sync. Defaults to 3.
    */
   lightJobRetryLimit: number;
-
-  /**
-   * How long to retain delta history in milliseconds. Defaults to 5000ms.
-   */
-  deltaRetentionTime: number;
 
   /**
    * Whether to merge chunk geometries to reduce draw calls. Useful for mobile. Defaults to false.
@@ -511,10 +526,9 @@ export type WorldClientOptions = {
    * {@link OrderIndependentTransparencyOptions}): water, glass, the
    * translucent texels of any see-through block, and every transparent
    * material in the world's scene, accumulated in any order and composited
-   * once. Requires the host to render the world into a render target with
-   * a depth texture, and to call `World.prepareTransparency` before each
-   * frame; a render that cannot accumulate says why and draws its layers in
-   * list order. `null` (the default) keeps the sorted pipeline: per-face
+   * once. Requires the host to draw the world with `World.renderFrame` into
+   * a render target with a float depth texture; a frame that cannot
+   * accumulate says why and draws its layers in list order. `null` (the default) keeps the sorted pipeline: per-face
    * sorting, medium bands and the per-pixel water side of glass.
    */
   orderIndependentTransparency: OrderIndependentTransparencyOptions | null;
@@ -560,11 +574,13 @@ export const defaultWorldClientOptions: WorldClientOptions = {
   maxOptimisticClientUpdates: 4000,
   maxImmediateServerUpdates: 500,
   lightJobTimeoutMs: 20000,
+  lightSnapshotBudgetBytes: 96 * 1024 * 1024,
   meshJobTimeoutMs: 30000,
   maxLightsUpdateTime: 5, // ms
   maxMeshesPerUpdate: 32,
   meshJobsInFlight: 2,
   borderSwapHoldMs: 20000,
+  maxMeshWorkers: 4,
   maxUrgentMeshWorkers: 4,
   isCullingChunksByFrustum: true,
   chunkCullShadowSafeDistance: 160,
@@ -603,7 +619,7 @@ export const defaultWorldClientOptions: WorldClientOptions = {
   farTerrainFogFarRatio: 1,
   farTerrainEdgeBand: 0.1,
   farTerrainSeamBand: 0,
-  chunkUniformsOverwrite: {},
+  chunkUniformValues: {},
   sunlightStartTimeFrac: 0.25,
   sunlightEndTimeFrac: 0.7,
   sunlightChangeSpan: 0.15,
@@ -613,7 +629,6 @@ export const defaultWorldClientOptions: WorldClientOptions = {
   useLightWorkers: true,
   maxLightWorkers: 4,
   lightJobRetryLimit: 3,
-  deltaRetentionTime: 5000,
   mergeChunkGeometries: false,
   maxQueuedWorkerJobs: 8,
   maxVoxelHistoryVoxels: 4096,
@@ -707,6 +722,13 @@ export type WorldServerOptions = {
    * sees the same sky.
    */
   seed: number;
+
+  /**
+   * How far a player's voice carries, in blocks: where its distance falloff
+   * reaches silence. `null` or absent when the world has no voice (see
+   * `VoiceChat`).
+   */
+  voiceRange?: number | null;
 };
 
 /**

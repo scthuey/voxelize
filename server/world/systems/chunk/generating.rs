@@ -5,13 +5,13 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use specs::{Entities, LazyUpdate, ReadExpect, ReadStorage, System, WriteExpect};
 
 use crate::world::profiler::Profiler;
+use crate::{perf_toggle, run_on_tick_pool, tick_split, PerfToggle};
 use crate::{
     BlockUtils, Chunk, ChunkInterests, ChunkOptions, ChunkRenewal, ChunkRequestsComp, ChunkStatus,
     ChunkUtils, Chunks, Clients, CurrentChunkComp, ETypeComp, EntityFlag, IDComp, JsonComp, Mesher,
     MessageType, MetadataComp, Pipeline, PositionComp, Registry, Resources, Stats, Vec2, Vec3,
     VoxelAccess, VoxelComp, WorldConfig,
 };
-use crate::{perf_toggle, run_on_tick_pool, tick_split, PerfToggle};
 
 /// Saved-chunk loads split across the tick pool from this many per tick. One
 /// load reads, parses and inflates a chunk file (milliseconds), so two
@@ -95,12 +95,22 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
         /*                          HANDLING PIPELINE RESULTS                         */
         /* -------------------------------------------------------------------------- */
 
-        for (mut chunk, extra_changes) in pipeline.results() {
+        for (mut chunk, mut extra_changes) in pipeline.results() {
+            // A chunk generating again after an eviction already delivered
+            // this stage's writes to its neighbors the first time.
+            if let ChunkStatus::Generating(stage) = chunk.status {
+                if pipeline.is_delivered(&chunk.coords, stage) {
+                    extra_changes.clear();
+                }
+            }
+
             for (voxel, id) in extra_changes {
                 let coords = ChunkUtils::map_voxel_to_chunk(voxel.0, voxel.1, voxel.2, chunk_size);
 
                 if chunks.is_chunk_ready(&coords) {
-                    chunks.update_voxel(&voxel, id);
+                    let write = [(voxel, id)];
+                    chunks.update_generated_voxels(&write);
+                    pipeline.absorb_writes(&coords, &write);
                 } else if mesher.has_chunk(&coords) {
                     // The target's Load pass is lighting a clone taken at
                     // dispatch. As a leftover this write would be baked in
@@ -402,7 +412,22 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
                     mesher.add_chunk(&chunk.coords, true);
                     continue;
                 }
+            }
+
+            // A relight of a chunk nobody rewrote, whose light came out as
+            // it was, has nothing to tell anyone: most of the chunks round
+            // a bulk edit are asked for only because light could have
+            // crossed their border, and for most it did not. Sending each
+            // whole would have every client rebuild every mesh in it.
+            let is_silent_relight = r#type == MessageType::Load
+                && mesher.is_relight(&chunk.coords)
+                && !chunks.rewritten.contains(&chunk.coords)
+                && chunks
+                    .raw(&chunk.coords)
+                    .is_some_and(|live| live.lights.data == chunk.lights.data);
+            if r#type == MessageType::Load {
                 mesher.accept_load(&chunk.coords);
+                chunks.rewritten.remove(&chunk.coords);
             }
 
             chunk.status = ChunkStatus::Ready;
@@ -429,7 +454,11 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
                 }
             }
 
-            chunks.add_chunk_to_send(&coords, &r#type, false);
+            if is_silent_relight {
+                chunks.silent_relights += 1;
+            } else {
+                chunks.add_chunk_to_send(&coords, &r#type, false);
+            }
 
             // An Update remesh was fed by lights the updating pass already
             // flooded into the live chunk, so only its meshes are newer. A
@@ -463,7 +492,8 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
             // edit, instead of being baked in raw and never shown.
             if !is_updating {
                 if let Some(writes) = pipeline.deferred.remove(&coords) {
-                    chunks.update_voxels(&writes);
+                    chunks.update_generated_voxels(&writes);
+                    pipeline.absorb_writes(&coords, &writes);
                 }
             }
         }
@@ -510,6 +540,37 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
         /* -------------------------------------------------------------------------- */
         /*                         PUSHING CHUNKS TO BE MESHED                        */
         /* -------------------------------------------------------------------------- */
+
+        // Relights a bulk rewrite asked for (`Chunks::request_relight`). Only
+        // so many run at once: each pass holds its whole neighbourhood's
+        // light arrays while it runs, and a large edit asks for hundreds. A
+        // chunk with a pass already in flight waits its turn, so the pass it
+        // gets reads the voxels the edit left.
+        if !chunks.relights.is_empty() {
+            let mut room = config
+                .max_chunks_per_tick
+                .max(1)
+                .saturating_sub(mesher.map.len());
+            let mut waiting = std::collections::VecDeque::new();
+            while let Some(coords) = chunks.relights.pop_front() {
+                if room == 0 || mesher.has_chunk(&coords) {
+                    waiting.push_back(coords);
+                    continue;
+                }
+                chunks.relight_set.remove(&coords);
+                // Not ready: the pass that readies it lights what it holds.
+                if !chunks.is_chunk_ready(&coords) {
+                    continue;
+                }
+                // Every level's light moved, whichever levels the edit wrote.
+                if let Some(chunk) = chunks.map.get_mut(&coords) {
+                    chunk.updated_levels.extend(0..config.sub_chunks as u32);
+                }
+                mesher.add_relight(&coords);
+                room -= 1;
+            }
+            chunks.relights = waiting;
+        }
 
         if !mesher.queue.is_empty() {
             mesher
@@ -566,7 +627,8 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
                     // (possible only when it was loaded from disk after the
                     // park) is an edit, never a raw write.
                     if let Some(blocks) = pipeline.leftovers.remove(&n_coords) {
-                        chunks.update_voxels(&blocks);
+                        chunks.update_generated_voxels(&blocks);
+                        pipeline.absorb_writes(&n_coords, &blocks);
                     }
                     continue;
                 }
@@ -600,7 +662,7 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
                 continue;
             }
 
-            pipeline.leftovers.remove(&coords);
+            pipeline.absorb_leftovers(&coords);
 
             let chunk = chunks.raw(&coords).unwrap().clone();
             ready_chunks.push((coords, chunk));
@@ -621,7 +683,10 @@ impl<'a> System<'a> for ChunkGeneratingSystem {
                         .needs_height_maps()
                         .needs_voxels();
 
-                    if chunk.meshes.is_some() {
+                    // A relight starts from darkness: flooding only ever
+                    // raises light, so the light the chunk holds would keep
+                    // every shadow the edit removed lit and vice versa.
+                    if chunk.meshes.is_some() && !mesher.is_relight(&coords) {
                         space = space.needs_lights()
                     }
 
@@ -779,20 +844,29 @@ mod generated_entity_tests {
     }
     #[test]
     fn stage_only_update_preserves_entity_identity_and_contents() {
-        let dir = std::env::temp_dir().join(format!("block-state-{}-{:?}",std::process::id(),std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "block-state-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::remove_dir_all(&dir).ok();
         let mut w = open(&dir);
-        let p = Vec3(3,1,3);
+        let p = Vec3(3, 1, 3);
         let entity = w.chunks().block_entities[&p];
-        let next = crate::BlockUtils::insert_stage(CHEST,1);
-        w.chunks_mut().update_voxel(&p,next);
-        wait(&mut w,"stage update committed",|w| w.chunks().get_raw_voxel(3,1,3)==next);
-        assert_eq!(w.chunks().block_entities[&p],entity);
-        assert_eq!(chest_json(&w),LOOT);
-        w.chunks_mut().update_voxel(&p,1);
-        wait(&mut w,"replacement removed entity",|w| w.chunks().get_voxel(3,1,3)==1);
+        let next = crate::BlockUtils::insert_stage(CHEST, 1);
+        w.chunks_mut().update_voxel(&p, next);
+        wait(&mut w, "stage update committed", |w| {
+            w.chunks().get_raw_voxel(3, 1, 3) == next
+        });
+        assert_eq!(w.chunks().block_entities[&p], entity);
+        assert_eq!(chest_json(&w), LOOT);
+        w.chunks_mut().update_voxel(&p, 1);
+        wait(&mut w, "replacement removed entity", |w| {
+            w.chunks().get_voxel(3, 1, 3) == 1
+        });
         assert!(!w.chunks().block_entities.contains_key(&p));
-        drop(w); std::fs::remove_dir_all(dir).ok();
+        drop(w);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

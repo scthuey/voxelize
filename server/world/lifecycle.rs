@@ -165,6 +165,7 @@ impl World {
         // reads the same file back.
         *self.write_resource::<ChatLog>() = ChatLog::open(None, 0);
         *self.write_resource::<ChatLog>() = ChatLog::from_config(&config);
+        *self.write_resource::<VoiceRoom>() = VoiceRoom::default();
 
         self.inbound_state.reset();
         self.ecs.maintain();
@@ -180,6 +181,66 @@ impl World {
         *self.write_resource::<WorldTimingContext>() = WorldTimingContext::new(new_name);
         self.tick_recorder.rename(new_name);
         self.hibernation = super::tick_stats::Hibernation::default();
+    }
+
+    /// Write everything this world persists (entities, edited chunks, the
+    /// clock) and return once it is on disk, without waiting for the next
+    /// save tick. The server calls this on every world before it stops, so a
+    /// restart never costs the seconds since the last save tick.
+    pub fn save_now(&mut self) {
+        let (is_saving, saves_entities, max_save_retries) = {
+            let config = self.config();
+            (
+                config.saving,
+                config.save_entities,
+                config.max_save_retries,
+            )
+        };
+        if !is_saving {
+            return;
+        }
+        let started = std::time::Instant::now();
+
+        let entities = if saves_entities {
+            let queued = super::systems::queue_entity_saves(
+                &self.ecs.read_resource::<BackgroundEntitiesSaver>(),
+                &self.ecs.read_storage::<IDComp>(),
+                &self.ecs.read_storage::<ETypeComp>(),
+                &self.ecs.read_storage::<DoNotPersistComp>(),
+                &self.ecs.write_storage::<MetadataComp>(),
+            );
+            self.ecs.read_resource::<BackgroundEntitiesSaver>().flush();
+            queued
+        } else {
+            0
+        };
+
+        let mut chunks_saved = 0;
+        {
+            let mut chunks = self.ecs.write_resource::<Chunks>();
+            let chunk_saver = self.ecs.read_resource::<BackgroundChunkSaver>();
+            for save in chunks.take_pending_saves(usize::MAX, max_save_retries) {
+                let (coords, epoch) = (save.coords.clone(), save.epoch);
+                if chunk_saver.queue_save(save) {
+                    chunks.note_save_in_flight(&coords, epoch);
+                    chunks_saved += 1;
+                }
+            }
+            chunk_saver.flush();
+            for outcome in chunk_saver.take_outcomes() {
+                chunks.note_save_outcome(&outcome);
+            }
+        }
+
+        self.ecs.read_resource::<Stats>().save();
+
+        info!(
+            "World {:?} saved {} entities and {} chunks in {:.0?}",
+            self.name,
+            entities,
+            chunks_saved,
+            started.elapsed()
+        );
     }
 
     /// Prepare to start.
@@ -355,7 +416,9 @@ impl World {
             && !hibernation_interval.is_zero()
             && !self.preloading
             && self.config().fixed_timestep.is_none()
-            && super::perf_toggles::perf_toggle(super::perf_toggles::PerfToggle::HibernateEmptyWorlds)
+            && super::perf_toggles::perf_toggle(
+                super::perf_toggles::PerfToggle::HibernateEmptyWorlds,
+            )
             && self.clients().is_empty();
         let (hibernating, expected_interval) =
             match self
@@ -385,6 +448,12 @@ impl World {
         // in an actor mailbox.
         let inbound_started = Instant::now();
         self.apply_inbound_state();
+        // Voice waits for the same moment: the frames staged since the last
+        // tick are relayed from the positions just applied.
+        self.apply_inbound_voice();
+        // A packet the clamp cut short is all a client that then stands
+        // still ever sends: walk its copy the rest of the way.
+        self.advance_stranded_peers();
         let inbound_time = inbound_started.elapsed();
 
         if self.preloading {

@@ -1,4 +1,4 @@
-import { Color, IUniform, MathUtils } from "three";
+import { Color, MathUtils } from "three/webgpu";
 
 /**
  * Per-channel coefficients for Beer-Lambert water extinction, expressed per
@@ -36,12 +36,69 @@ export const WATER_OPTICS = Object.freeze({
   viewExtinctionScale: 0.22,
 
   /**
+   * How much farther the view extinction closes with no sun on the water,
+   * blending to 1 in full sun. Clear-water clarity is a daylight look: by
+   * night it let the seabed stand out across a whole dark ocean.
+   */
+  nightViewExtinctionBoost: 3.5,
+
+  /**
    * Fraction of downwelling extinction applied to the in-scattered color for
    * above-surface views. Full endpoint extinction makes a deep column collapse
    * into an oil-dark patch because much of the visible scatter came from
    * shallower points along the ray; this approximates that integrated path.
    */
   aboveSurfaceScatterDepthScale: 0.3,
+
+  /**
+   * A regional water look: water that has taken on a colour of its own,
+   * as a muddy pool or a swamp has. A chunk carries the look at its four
+   * corners (`Chunk.waterTints`) and every surface vertex and the camera
+   * blend between them, so `amount` (how far the water has turned, 0..1)
+   * and the colour change over many blocks, never along an edge.
+   */
+  regionalLook: {
+    /** The look comes on as 1 - (1 - amount)^this. The world's plain water
+     * is a bright, saturated colour, and an even mix of it with a darker
+     * look is neither: it reads grey. Shaped, a place a third turned
+     * already wears most of the look, and the grey is a narrow band at the
+     * very edge of a region. */
+    amountCurve: 2.4,
+    /** Extinction per block of turned water over what lies under it, seen
+     * from above. Turned water is turbid: at 5 a hand's depth of it hides
+     * most of what is below, and half a block hides all of it, so the bed,
+     * a wading leg and a body just under the surface are simply gone and
+     * the water is a sheet of its own colour. */
+    bodyDensity: 5,
+    /** How much of the surface texture's own colour turned water keeps.
+     * None: the texture is a saturated blue, and a little of it greys any
+     * warm look. Its brightness still carries the ripple art. */
+    textureKeep: 0,
+    /** Gain on the look's colour where it stands in for the texture, over
+     * the texture's brightness: set so the look's colour is the water's
+     * colour in full daylight. */
+    bodyGain: 3.7,
+    /** Caustics left on the bed under fully turned water. */
+    causticKeep: 0,
+    /** The share of the sky's mirror, and of the sun's glint, fully turned
+     * water keeps: it shows its own colour where clear water shows sky. */
+    reflectionKeep: 0.8,
+    /** The share of the sky its ripple crests still catch. */
+    crestKeep: 0.6,
+    /** In-scatter of fully turned water, relative to the look's colour,
+     * under full sun: what the camera's fog fades toward inside it. */
+    scatterGain: 1.15,
+    /** That in-scatter dims by this per block of depth: turned water lets
+     * little light down, so it is dark a few blocks under. */
+    scatterDepthDimming: 0.28,
+    /** The camera's view extinction is multiplied by 1 + this in fully
+     * turned water: sight closes from tens of blocks to under two. */
+    viewExtinctionBoost: 60,
+    /** How fast the camera's look follows the water it is in, per second:
+     * quick enough to keep up with a swimmer, slow enough that a chunk
+     * arriving never pops the colour. */
+    smoothingSpeed: 2.5,
+  },
 
   /**
    * In-scattered water color just below the surface under full sun (SRGB).
@@ -682,76 +739,6 @@ export const FLOW_CREST_PHASE_PER_HEIGHT =
 export const FLUID_SPILL_CORNER_MIN_HEIGHT =
   (WATER_OPTICS.fluidSurfaceHeight + 1) / 2;
 
-/**
- * Samples every {@link WATER_OPTICS.surfaceNormalLayers} entry of the slope
- * map at `waterRippleXZ` (declared by the caller: the fragment's `wPos.xz`,
- * or its 1/16-block texel centre) for `waterSeconds`, accumulating the
- * decoded, bump-weighted slopes into `waterSlopeSum` (declared by the
- * caller). Each layer's texel stays in scope as `waterTexel<i>` so the
- * height channel can be read for crest highlights without a second lookup;
- * the first layer's height also gates the last layer's bump into patches
- * ({@link WATER_OPTICS.ripplePatchFloor}). The red and green channels
- * decode `rg * 2 - 1` to -1..1, the tile's steepest facet at ±1 (see
- * `water-normal-texture.ts`).
- */
-/**
- * A tileable caustic web (after Dave Hoskins' water caustic): bright where
- * an iterated warp's focus lines meet, repeating every three blocks. Shared
- * by the seabed caustics, the surface underside and the client's light
- * shafts, so all three show one pattern on one clock. Returns 0..1.
- */
-export const WATER_CAUSTIC_WEB_GLSL = `
-float waterCausticWeb(vec2 cwPos, float cwSeconds) {
-  vec2 cwP = mod(cwPos * (6.28318 / 3.0), 6.28318) - 250.0;
-  vec2 cwI = cwP;
-  float cwSum = 1.0;
-  for (int cwN = 0; cwN < 4; cwN++) {
-    float cwT = cwSeconds * 0.45 * (1.0 - 3.5 / float(cwN + 1));
-    cwI = cwP + vec2(
-      cos(cwT - cwI.x) + sin(cwT + cwI.y),
-      sin(cwT - cwI.y) + cos(cwT + cwI.x)
-    );
-    cwSum += 1.0 / length(vec2(
-      cwP.x / (sin(cwI.x + cwT) / 0.005),
-      cwP.y / (cos(cwI.y + cwT) / 0.005)
-    ));
-  }
-  cwSum = 1.17 - pow(cwSum / 4.0, 1.4);
-  return clamp(pow(abs(cwSum), 8.0), 0.0, 1.0);
-}
-`;
-
-export const WATER_SURFACE_NORMAL_LAYERS_GLSL = WATER_OPTICS.surfaceNormalLayers
-  .map((layer, index, layers) => {
-    const cos = Math.cos(layer.rotation).toFixed(6);
-    const sin = Math.sin(layer.rotation).toFixed(6);
-    const negSin = (-Math.sin(layer.rotation)).toFixed(6);
-    const [driftX, driftZ] = layer.drift;
-    // Tile size and stretch fold into one per-axis scale on the rotated
-    // position: the axis with the larger factor repeats sooner, so the
-    // ridges come out long along the other one.
-    const scaleX = (layer.stretch[0] / layer.tileBlocks).toFixed(6);
-    const scaleY = (layer.stretch[1] / layer.tileBlocks).toFixed(6);
-    const isSwell = index === 0;
-    const isFinest = index === layers.length - 1;
-    const patchGate = isFinest && !isSwell ? " * ripplePatch" : "";
-    const patchDefinition = isSwell
-      ? `
-  float ripplePatch = mix(
-    ${WATER_OPTICS.ripplePatchFloor.toFixed(4)},
-    1.0,
-    waterTexel0.b
-  );`
-      : "";
-    return `
-  vec2 waterUv${index} = mat2(${cos}, ${sin}, ${negSin}, ${cos})
-    * (waterRippleXZ + vec2(${driftX.toFixed(4)}, ${driftZ.toFixed(4)}) * waterSeconds)
-    * vec2(${scaleX}, ${scaleY});
-  vec4 waterTexel${index} = texture2D(uWaterNormalMap, waterUv${index});${patchDefinition}
-  waterSlopeSum += (waterTexel${index}.rg * 2.0 - 1.0)
-    * ${layer.bump.toFixed(4)}${patchGate};`;
-  })
-  .join("");
 
 export const WATER_SURFACE_SCATTER_COLOR = new Color(
   WATER_OPTICS.surfaceScatterColor,
@@ -781,71 +768,8 @@ export const WATER_PANE_EXTINCTION: WaterChannelCoefficients =
     WATER_OPTICS.paneViewExtinctionScale,
   );
 
-function coefficientsToGlslVec3(
-  coefficients: WaterChannelCoefficients,
-): string {
-  return `vec3(${coefficients.red.toFixed(5)}, ${coefficients.green.toFixed(
-    5,
-  )}, ${coefficients.blue.toFixed(5)})`;
-}
 
-function colorToGlslVec3(color: Color): string {
-  return `vec3(${color.r.toFixed(5)}, ${color.g.toFixed(5)}, ${color.b.toFixed(
-    5,
-  )})`;
-}
 
-export const WATER_DOWNWELLING_EXTINCTION_GLSL = coefficientsToGlslVec3(
-  WATER_OPTICS.downwellingExtinction,
-);
-
-export const WATER_VIEW_EXTINCTION_GLSL = coefficientsToGlslVec3(
-  WATER_VIEW_EXTINCTION,
-);
-
-export const WATER_PANE_EXTINCTION_GLSL = coefficientsToGlslVec3(
-  WATER_PANE_EXTINCTION,
-);
-
-export const WATER_SURFACE_SCATTER_GLSL = colorToGlslVec3(
-  WATER_SURFACE_SCATTER_COLOR,
-);
-
-export const UNDERWATER_FOG_UNIFORM_DECLARATIONS = `
-uniform float uCameraSubmersion;
-uniform float uCameraWaterPlaneY;
-uniform vec3 uUnderwaterAmbient;
-uniform float uUnderwaterViewScale;
-`;
-
-/**
- * Per-channel exponential (Beer-Lambert) fog along the camera's underwater
- * view path. Expects `vWorldPosition`, `cameraPosition`, and `gl_FragColor`
- * in scope. The path is clamped at the waterline plane so geometry above the
- * surface only receives fog for the submerged segment of the ray.
- */
-/** Emission loses light along the ray but does not add ambient water light. */
-export const createUnderwaterFogFragment = (isEmission = false) => `
-if (uCameraSubmersion > 0.001) {
-  vec3 uwRay = vWorldPosition.xyz - cameraPosition;
-  float uwDist = max(length(uwRay), 1e-4);
-  float uwPath = uwDist;
-  if (uwRay.y > 1e-4) {
-    float uwToPlane = (uCameraWaterPlaneY - cameraPosition.y) * uwDist / uwRay.y;
-    uwPath = min(uwPath, max(uwToPlane, 0.0));
-  }
-  // A material that never set the A/B scale reads 0: the baked extinction.
-  float uwScale = uUnderwaterViewScale > 0.0 ? uUnderwaterViewScale : 1.0;
-  vec3 uwTransmit = exp(-${WATER_VIEW_EXTINCTION_GLSL} * uwPath * uwScale);
-  // In-scatter from the surface side: brighter looking up, darker down.
-  vec3 uwInScatter = uUnderwaterAmbient
-    * (1.0 + ${WATER_OPTICS.underwaterInScatterTilt.toFixed(4)} * uwRay.y / uwDist);
-  vec3 uwColor = gl_FragColor.rgb * uwTransmit${isEmission ? "" : " + uwInScatter * (1.0 - uwTransmit)"};
-  gl_FragColor.rgb = mix(gl_FragColor.rgb, uwColor, uCameraSubmersion);
-}
-`;
-
-export const UNDERWATER_FOG_FRAGMENT = createUnderwaterFogFragment();
 
 /**
  * The underwater in-scatter's brightness, against the scatter colour, for
@@ -879,7 +803,7 @@ export const UNDERSIDE_CRITICAL_COS = Math.sqrt(
 
 /**
  * The share of the scene above in the underside's colour at `cosIncidence`
- * (mirrors the Snell-window GLSL): the window's Fresnel transmission over
+ * (mirrors the Snell window in shading/water-surface.ts): the window's Fresnel transmission over
  * the dry world showing through the rest of the surface.
  */
 export function undersideSceneShare(cosIncidence: number): number {
@@ -893,42 +817,6 @@ export function undersideSceneShare(cosIncidence: number): number {
     );
   const window = undersideTransmission(cosI);
   return window + (1 - window) * leak;
-}
-
-export interface UnderwaterFogUniforms {
-  uCameraSubmersion: IUniform<number>;
-  uCameraWaterPlaneY: IUniform<number>;
-  uUnderwaterAmbient: IUniform<Color>;
-  /** A/B scale on the view extinction; 0 or absent means the baked one. */
-  uUnderwaterViewScale?: IUniform<number>;
-}
-
-export interface UnderwaterFogSource {
-  submersion: number;
-  waterPlaneY: number;
-  ambientColor: Color;
-  viewExtinctionScale?: number;
-}
-
-export function createUnderwaterFogUniforms(): UnderwaterFogUniforms {
-  return {
-    uCameraSubmersion: { value: 0 },
-    uCameraWaterPlaneY: { value: 0 },
-    uUnderwaterAmbient: { value: new Color(0, 0, 0) },
-    uUnderwaterViewScale: { value: 1 },
-  };
-}
-
-export function updateUnderwaterFogUniforms(
-  target: UnderwaterFogUniforms,
-  source: UnderwaterFogSource,
-): void {
-  target.uCameraSubmersion.value = source.submersion;
-  target.uCameraWaterPlaneY.value = source.waterPlaneY;
-  target.uUnderwaterAmbient.value.copy(source.ambientColor);
-  if (target.uUnderwaterViewScale) {
-    target.uUnderwaterViewScale.value = source.viewExtinctionScale ?? 1;
-  }
 }
 
 export function getDownwellingTransmittance(depth: number, out: Color): Color {
@@ -1107,7 +995,17 @@ export type WaterOpticsFrameInput = {
   column: WaterColumnSample | null;
   sunStrength: number;
   deltaSeconds: number;
+  /**
+   * The regional water look where the camera is (`World.getWaterLookAt`):
+   * `null` for the world's plain water, `undefined` where it is not known
+   * (no chunk there yet), which holds the look the camera already has.
+   */
+  look?: WaterLook | null;
 };
+
+/** A regional water look at a point: the colour water takes on there
+ * (0..1) and how far it has turned (0 plain water, 1 wholly that colour). */
+export type WaterLook = { r: number; g: number; b: number; amount: number };
 
 /**
  * Per-frame driver of the camera's underwater state. Smooths submersion and
@@ -1124,15 +1022,33 @@ export class WaterOptics {
   public skyFade = 0;
 
   /**
-   * A/B knob on the underwater view extinction, relative to the baked
-   * `viewExtinctionScale`: 1 is the shipped clarity, 0.35 / 0.22 the
-   * earlier, murkier water.
+   * The underwater view extinction this frame, relative to the baked
+   * `viewExtinctionScale`: 1 under full sun, up to
+   * `nightViewExtinctionBoost` with none.
    */
   public viewExtinctionScale = 1;
 
   public readonly ambientColor = new Color(0, 0, 0);
 
   public readonly lightFilter = new Color(1, 1, 1);
+
+  /**
+   * How strongly the water around the camera wears its regional look,
+   * 0..1, eased over time and shaped as the surface shader shapes it
+   * (`regionalLook.amountCurve`): what a view effect of the app's own (a
+   * lens tint, drifting silt) should scale by. Follows the camera's place
+   * in air too, so it is already there at the moment of a dive.
+   */
+  public lookAmount = 0;
+
+  /** The eased amount before shaping. */
+  private lookTurned = 0;
+
+  /** The colour of that look (meaningful while `lookAmount` is over 0). */
+  public readonly lookColor = new Color(0, 0, 0);
+
+  /** The look, premultiplied, as it is eased: colour times amount. */
+  private readonly lookPremultiplied = new Color(0, 0, 0);
 
   private readonly transmittanceScratch = new Color();
 
@@ -1172,6 +1088,57 @@ export class WaterOptics {
       : targetDepth;
 
     getUnderwaterAmbientColor(this.depth, sunStrength, this.ambientColor);
+
+    this.viewExtinctionScale = MathUtils.lerp(
+      WATER_OPTICS.nightViewExtinctionBoost,
+      1,
+      MathUtils.clamp(sunStrength, 0, 1),
+    );
+
+    // The regional look, eased premultiplied so the colour and the amount
+    // arrive together: turned water scatters its own colour and closes the
+    // view, each in proportion to how far it has turned.
+    if (input.look !== undefined) {
+      const R = WATER_OPTICS.regionalLook;
+      const to = input.look;
+      const amount = to ? MathUtils.clamp(to.amount, 0, 1) : 0;
+      this.lookTurned = expSmooth(
+        this.lookTurned,
+        amount,
+        R.smoothingSpeed,
+        delta,
+      );
+      this.lookPremultiplied.setRGB(
+        expSmooth(this.lookPremultiplied.r, to ? to.r * amount : 0, R.smoothingSpeed, delta),
+        expSmooth(this.lookPremultiplied.g, to ? to.g * amount : 0, R.smoothingSpeed, delta),
+        expSmooth(this.lookPremultiplied.b, to ? to.b * amount : 0, R.smoothingSpeed, delta),
+      );
+      if (this.lookTurned < 0.002 && amount === 0) {
+        this.lookTurned = 0;
+        this.lookPremultiplied.setRGB(0, 0, 0);
+      }
+      this.lookAmount = 1 - (1 - this.lookTurned) ** R.amountCurve;
+    }
+    if (this.lookTurned > 0) {
+      const R = WATER_OPTICS.regionalLook;
+      const inverse = 1 / Math.max(this.lookTurned, 1e-3);
+      this.lookColor.setRGB(
+        this.lookPremultiplied.r * inverse,
+        this.lookPremultiplied.g * inverse,
+        this.lookPremultiplied.b * inverse,
+      );
+      const scatter =
+        getEffectiveScatterStrength(sunStrength) *
+        R.scatterGain *
+        Math.exp(-R.scatterDepthDimming * Math.max(this.depth, 0));
+      this.ambientColor.lerp(
+        this.transmittanceScratch
+          .copy(this.lookColor)
+          .multiplyScalar(scatter),
+        this.lookAmount,
+      );
+      this.viewExtinctionScale *= 1 + R.viewExtinctionBoost * this.lookAmount;
+    }
 
     this.skyFade =
       this.submersion *

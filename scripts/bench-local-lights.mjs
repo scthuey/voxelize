@@ -55,7 +55,7 @@ const browser = await puppeteer.launch({
   executablePath: cachedChrome(),
   headless: "new",
   args: [
-    "--no-sandbox",
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []),
     "--disable-dev-shm-usage",
     "--enable-unsafe-swiftshader",
     "--use-angle=swiftshader",
@@ -272,16 +272,6 @@ if (shouldRun("tiers")) {
     await screenshot(`s_tier_${tier}`);
   }
   await bench("setTier", "high");
-}
-
-// ── context loss/restore ─────────────────────────────────────────────────
-if (shouldRun("context")) {
-  await teleportAndLook(EYE, ORIGIN);
-  await settle();
-  await bench("loseContext");
-  await sleep(4000);
-  results.scenes.context = await measure("after context restore", 6);
-  await screenshot("s_context_restored");
 }
 
 results.finishedAt = new Date().toISOString();

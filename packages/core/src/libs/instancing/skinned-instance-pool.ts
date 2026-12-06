@@ -1,11 +1,13 @@
-import * as THREE from "three";
-
-import { ShaderLightingUniforms } from "../../core/world/chunk-renderer";
-import { updateEntityShadowUniforms } from "../../core/world/entity-shadow-uniforms";
+import * as THREE from "three/webgpu";
 
 import { BoneTextureManager } from "./bone-texture-manager";
 import { atlasSurface, EntitySurfaceOptions } from "./entity-surface";
-import { writeInstanceColor, writeInstanceMatrix } from "./instance-write";
+import {
+  type InstanceAttribute,
+  markInstanceChanged,
+  writeInstanceColor,
+  writeInstanceMatrix,
+} from "./instance-write";
 import {
   EntityFaceShades,
   InstancedSkinnedDepthMaterial,
@@ -13,6 +15,7 @@ import {
   InstancedSkinnedMaterialOptions,
 } from "./instanced-skinned-material";
 import { measureLegLength } from "./leg-length";
+import { measureMeshReach } from "./mesh-reach";
 import { measureMeshTop } from "./mesh-top";
 import {
   noteLazyBake,
@@ -20,6 +23,7 @@ import {
   warmableRosterCount,
   warmNextRosterEntry,
 } from "./pool-warmup";
+import { packVertexBuffers } from "./vertex-buffers";
 
 /// Where a pool gets each variant's texture. The default builds it and the
 /// pool owns it; a game with a persistent atlas cache (painted once, restored
@@ -124,6 +128,9 @@ export interface SkinnedRigInfo {
   /// Tallest point of the drawn mesh above the origin, mesh units
   /// (mesh-top.ts).
   meshTop: number | null;
+  /// Farthest point of the drawn mesh from the origin, mesh units
+  /// (mesh-reach.ts).
+  reach: number;
 }
 
 interface InstanceSlot {
@@ -145,10 +152,11 @@ interface VariantPool {
   rigInfo: SkinnedRigInfo;
   slots: Map<number, InstanceSlot>;
   freeIndices: number[];
-  instanceBoneOffsetAttr: THREE.InstancedBufferAttribute;
-  instanceHitEffectAttr: THREE.InstancedBufferAttribute;
-  instanceLightColorAttr: THREE.InstancedBufferAttribute;
-  instanceEmissiveAttr: THREE.InstancedBufferAttribute | null;
+  instanceBoneOffsetAttr: InstanceAttribute;
+  instanceHitEffectAttr: InstanceAttribute;
+  instanceLightColorAttr: InstanceAttribute;
+  instanceTintAttr: InstanceAttribute;
+  instanceEmissiveAttr: InstanceAttribute | null;
   emissiveDefault: number;
 }
 
@@ -163,8 +171,9 @@ const DEFAULT_HIT_EFFECT_INTENSITY = 0.5;
  * Instances are addressed by the global slot `allocate` returns. Per frame:
  * `setInstanceMatrix` (the root transform), `setBoneMatrix` /
  * `setBoneMatrices` (each bone relative to its pivot), and
- * `setInstanceLightColor` (the voxel light at the instance). Writes that do
- * not change anything upload nothing.
+ * `setInstanceLightColor` (the voxel light at the instance). Once per
+ * instance, `setInstanceTint` gives one individual its own colouring over
+ * the variant's paint. Writes that do not change anything upload nothing.
  *
  * Implements `WarmablePool`, so an {@link InstancedEntityRoster} bakes every
  * variant before play begins.
@@ -189,15 +198,9 @@ export class SkinnedInstancePool<
 
   private zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
 
-  /// The lighting the pools were last shown. A variant baked mid-session
-  /// has missed every `updateShadowUniforms` so far, so it is caught up at
-  /// birth rather than rendering its first frame with the material's
-  /// unlit defaults.
-  private lightingUniforms: ShaderLightingUniforms | null = null;
-
   constructor(
     config: SkinnedFamilyConfig<TVariant>,
-    maxInstancesPerVariant: number = 100,
+    maxInstancesPerVariant = 100,
   ) {
     super();
     this.config = config;
@@ -271,6 +274,7 @@ export class SkinnedInstancePool<
       boneCount,
       legLength: measureLegLength(geometry),
       meshTop: measureMeshTop(geometry),
+      reach: measureMeshReach(geometry),
     };
     const rigInfo = config.rigInfo
       ? { ...measured, ...config.rigInfo(variant, isBaby, measured) }
@@ -303,13 +307,6 @@ export class SkinnedInstancePool<
       },
     );
 
-    if (this.lightingUniforms) {
-      updateEntityShadowUniforms(
-        material.shadowUniforms,
-        this.lightingUniforms,
-      );
-    }
-
     const mesh = new THREE.InstancedMesh(geometry, material, max);
     mesh.name = `${config.family}:${key}`;
     mesh.frustumCulled = false;
@@ -332,6 +329,7 @@ export class SkinnedInstancePool<
     const boneOffsets = new Float32Array(max);
     const hitEffects = new Float32Array(max);
     const lightColors = new Float32Array(max * 3);
+    const tints = new Float32Array(max * 3).fill(1);
 
     for (let i = 0; i < max; i++) {
       boneOffsets[i] = i * boneCount;
@@ -352,10 +350,12 @@ export class SkinnedInstancePool<
       lightColors,
       3,
     );
+    const instanceTintAttr = new THREE.InstancedBufferAttribute(tints, 3);
 
     geometry.setAttribute("instanceBoneOffset", instanceBoneOffsetAttr);
     geometry.setAttribute("instanceHitEffect", instanceHitEffectAttr);
     geometry.setAttribute("instanceLightColor", instanceLightColorAttr);
+    geometry.setAttribute("instanceTint", instanceTintAttr);
 
     const emissiveDefault = config.emissive?.(variant, isBaby) ?? 0;
     let instanceEmissiveAttr: THREE.InstancedBufferAttribute | null = null;
@@ -366,6 +366,13 @@ export class SkinnedInstancePool<
       );
       geometry.setAttribute("instanceEmissive", instanceEmissiveAttr);
     }
+
+    // One buffer per rate, the per-vertex attributes in one and the
+    // per-instance ones in another: separately they would pass WebGPU's
+    // eight vertex buffers a pipeline may bind.
+    const packed = packVertexBuffers(geometry);
+    const attributeOf = (name: string) =>
+      (packed.get(name) ?? geometry.getAttribute(name)) as InstanceAttribute;
 
     const freeIndices: number[] = [];
     for (let i = max - 1; i >= 0; i--) {
@@ -384,10 +391,13 @@ export class SkinnedInstancePool<
       rigInfo,
       slots: new Map(),
       freeIndices,
-      instanceBoneOffsetAttr,
-      instanceHitEffectAttr,
-      instanceLightColorAttr,
-      instanceEmissiveAttr,
+      instanceBoneOffsetAttr: attributeOf("instanceBoneOffset"),
+      instanceHitEffectAttr: attributeOf("instanceHitEffect"),
+      instanceLightColorAttr: attributeOf("instanceLightColor"),
+      instanceTintAttr: attributeOf("instanceTint"),
+      instanceEmissiveAttr: instanceEmissiveAttr
+        ? attributeOf("instanceEmissive")
+        : null,
       emissiveDefault,
     };
 
@@ -399,7 +409,7 @@ export class SkinnedInstancePool<
 
   /// A slot for one instance of `variant`, or -1 when the variant is unknown
   /// or its pool is full.
-  allocate(variant: TVariant, isBaby: boolean = false): number {
+  allocate(variant: TVariant, isBaby = false): number {
     const pool = this.getOrCreateVariantPool(variant, isBaby);
     if (!pool) return -1;
     if (pool.freeIndices.length === 0) {
@@ -429,7 +439,7 @@ export class SkinnedInstancePool<
       localIndex,
       boneOffset * pool.rigInfo.boneCount,
     );
-    pool.instanceBoneOffsetAttr.needsUpdate = true;
+    markInstanceChanged(pool.instanceBoneOffsetAttr, localIndex);
 
     pool.mesh.count = Math.max(pool.mesh.count, localIndex + 1);
 
@@ -454,15 +464,17 @@ export class SkinnedInstancePool<
     pool.slots.delete(localIndex);
     pool.freeIndices.push(localIndex);
 
-    pool.mesh.setMatrixAt(localIndex, this.zeroMatrix);
-    pool.mesh.instanceMatrix.needsUpdate = true;
+    writeInstanceMatrix(pool.mesh, localIndex, this.zeroMatrix);
 
     pool.instanceHitEffectAttr.setX(localIndex, 0);
-    pool.instanceHitEffectAttr.needsUpdate = true;
+    markInstanceChanged(pool.instanceHitEffectAttr, localIndex);
+
+    // The next body in this slot is someone else, in the variant's own paint.
+    writeInstanceColor(pool.instanceTintAttr, localIndex, 1, 1, 1);
 
     if (pool.instanceEmissiveAttr) {
       pool.instanceEmissiveAttr.setX(localIndex, pool.emissiveDefault);
-      pool.instanceEmissiveAttr.needsUpdate = true;
+      markInstanceChanged(pool.instanceEmissiveAttr, localIndex);
     }
 
     this.updateMeshCount(pool);
@@ -495,6 +507,47 @@ export class SkinnedInstancePool<
     const slot = pool.slots.get(mapping.localIndex);
     if (!slot) return null;
     return { pool, slot };
+  }
+
+  /// The body `globalSlot` draws: its variant's bind-pose bounds in model
+  /// space and the root transform last written by `setInstanceMatrix`
+  /// (position, heading, scale). For effects that wrap a body without knowing
+  /// its family, such as flames on a burning creature. False when the slot
+  /// is not allocated.
+  getInstanceFrame(
+    globalSlot: number,
+    matrix: THREE.Matrix4,
+    bounds: THREE.Box3,
+  ): boolean {
+    const resolved = this.resolve(globalSlot);
+    if (!resolved) return false;
+    const geometry = resolved.pool.mesh.geometry;
+    if (!geometry.boundingBox) geometry.computeBoundingBox();
+    if (!geometry.boundingBox || geometry.boundingBox.isEmpty()) return false;
+    bounds.copy(geometry.boundingBox);
+    resolved.pool.mesh.getMatrixAt(resolved.slot.localIndex, matrix);
+    return true;
+  }
+
+  /// How far the body `globalSlot` draws reaches from its root, in blocks:
+  /// its variant's rest-pose reach at the scale of the root transform last
+  /// written by `setInstanceMatrix`. A sphere of this radius about the root
+  /// holds the body however it is turned, which is the bound the off-screen
+  /// test wants (`Entity.offscreenRadius`). 0 when the slot is not
+  /// allocated, or is hidden.
+  getInstanceReach(globalSlot: number): number {
+    const resolved = this.resolve(globalSlot);
+    if (!resolved) return 0;
+    const elements = resolved.pool.mesh.instanceMatrix.array;
+    const offset = resolved.slot.localIndex * 16;
+    let scaleSq = 0;
+    for (let column = 0; column < 3; column++) {
+      const x = elements[offset + column * 4];
+      const y = elements[offset + column * 4 + 1];
+      const z = elements[offset + column * 4 + 2];
+      scaleSq = Math.max(scaleSq, x * x + y * y + z * z);
+    }
+    return resolved.pool.rigInfo.reach * Math.sqrt(scaleSq);
   }
 
   setInstanceMatrix(globalSlot: number, matrix: THREE.Matrix4): void {
@@ -551,6 +604,25 @@ export class SkinnedInstancePool<
     );
   }
 
+  /// One individual's colouring: multiplies the variant's paint on this
+  /// instance only, so a herd baked from one atlas can hold darker, paler or
+  /// warmer animals at no extra texture or draw call. (1, 1, 1), the default
+  /// and what `free` restores, draws the paint as baked. The material spares
+  /// the near-white texels (enamel, claws, a glint in the eye), the way a
+  /// coat's pigment leaves them. Set it when the slot is taken; it costs
+  /// nothing per frame after.
+  setInstanceTint(globalSlot: number, r: number, g: number, b: number): void {
+    const resolved = this.resolve(globalSlot);
+    if (!resolved) return;
+    writeInstanceColor(
+      resolved.pool.instanceTintAttr,
+      resolved.slot.localIndex,
+      r,
+      g,
+      b,
+    );
+  }
+
   /// Lights the family's emissive face on one instance (config `emissive`).
   setEmissive(globalSlot: number, value: number): void {
     const resolved = this.resolve(globalSlot);
@@ -559,14 +631,13 @@ export class SkinnedInstancePool<
     const index = resolved.slot.localIndex;
     if (attr.getX(index) === value) return;
     attr.setX(index, value);
-    attr.needsUpdate = true;
+    markInstanceChanged(attr, index);
   }
 
-  update(_deltaTime: number, renderer: THREE.WebGLRenderer): void {
+  update(_deltaTime: number, renderer: THREE.Renderer): void {
     const now = performance.now();
 
     for (const pool of this.variantPools.values()) {
-      let isHitEffectDirty = false;
       for (const [localIndex, slot] of pool.slots) {
         if (slot.hitEffect > 0) {
           const elapsed = now - slot.hitEffectDecayStart;
@@ -577,18 +648,16 @@ export class SkinnedInstancePool<
               this.hitEffectIntensity * (1 - elapsed / HIT_EFFECT_DURATION_MS);
           }
           pool.instanceHitEffectAttr.setX(localIndex, slot.hitEffect);
-          isHitEffectDirty = true;
+          markInstanceChanged(pool.instanceHitEffectAttr, localIndex);
         }
       }
 
-      if (isHitEffectDirty) pool.instanceHitEffectAttr.needsUpdate = true;
       pool.boneManager.upload(renderer);
-      pool.material.setTime(now * 0.001);
     }
   }
 
   /// What the family's `rigInfo` adds, over the measured facts.
-  getRigInfo(variant: TVariant, isBaby: boolean = false): TInfo | undefined {
+  getRigInfo(variant: TVariant, isBaby = false): TInfo | undefined {
     return this.getOrCreateVariantPool(variant, isBaby)?.rigInfo as
       | TInfo
       | undefined;
@@ -615,17 +684,6 @@ export class SkinnedInstancePool<
       meshes.set(pool.key, pool.mesh);
     }
     return meshes;
-  }
-
-  updateShadowUniforms(lightingUniforms: ShaderLightingUniforms): void {
-    this.lightingUniforms = lightingUniforms;
-
-    for (const pool of this.variantPools.values()) {
-      updateEntityShadowUniforms(
-        pool.material.shadowUniforms,
-        lightingUniforms,
-      );
-    }
   }
 
   dispose(): void {

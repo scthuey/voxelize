@@ -1,4 +1,4 @@
-use crate::{between, Registry, Vec3, VoxelAccess};
+use crate::{between, BlockUtils, Registry, Vec3, VoxelAccess};
 
 use super::aabb::AABB;
 
@@ -121,12 +121,16 @@ fn sweep_aabb(target: &AABB, other: &AABB, vector: &Vec3<f32>) -> SweepResults {
     SweepResults { h, nx, ny, nz }
 }
 
+/// Sweeps `target` along `velocity`, invoking `callback` at the first
+/// collision. The callback's last argument is the world-space top (`max_y`)
+/// of the box actually hit, so auto-stepping rises to that box rather than to
+/// the tallest box sharing the voxel.
 pub fn sweep(
     space: &dyn VoxelAccess,
     registry: &Registry,
     target: &mut AABB,
     velocity: &Vec3<f32>,
-    callback: &mut dyn FnMut(f32, usize, i32, &mut [f32; 3]) -> bool,
+    callback: &mut dyn FnMut(f32, usize, i32, &mut [f32; 3], f32) -> bool,
     translate: bool,
     max_iterations: usize,
 ) {
@@ -187,17 +191,24 @@ pub fn sweep(
         ny: 0.0,
         nz: 0.0,
     };
+    // World-space top of the box `closest` was found against: the box the
+    // body actually collided with, not the tallest box in its voxel.
+    let mut closest_top = f32::NEG_INFINITY;
 
     for vx in (min_x as i32)..=(max_x as i32) {
         for vz in (min_z as i32)..=(max_z as i32) {
             for vy in (min_y as i32)..=(max_y as i32) {
-                let id = space.get_voxel(vx, vy, vz);
-                let block = registry.get_block_by_id(id);
-                let rotation = block.rotation_of(space.get_raw_voxel(vx, vy, vz));
+                // One raw read serves both the id and the rotation: every
+                // body in every physics step sweeps through here, and the
+                // id read was a second chunk lookup for the same voxel.
+                let raw = space.get_raw_voxel(vx, vy, vz);
+                let block = registry.get_block_by_id(BlockUtils::extract_id(raw));
 
                 if block.is_fluid || block.is_empty || block.is_passable {
                     continue;
                 }
+
+                let rotation = block.rotation_of(raw);
 
                 let aabbs = block.get_aabbs(&Vec3(vx, vy, vz), space, registry);
 
@@ -212,6 +223,7 @@ pub fn sweep(
 
                     if result.h < closest.h {
                         closest = result;
+                        closest_top = block_aabb.max_y;
                     }
                 })
             }
@@ -247,7 +259,7 @@ pub fn sweep(
         (1.0 - closest.h) * vz,
     ];
 
-    if dir != 0 && callback(mag * closest.h, axis, dir, &mut leftover) {
+    if dir != 0 && callback(mag * closest.h, axis, dir, &mut leftover, closest_top) {
         return;
     }
 

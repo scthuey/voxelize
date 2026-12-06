@@ -1,5 +1,19 @@
+import { AABB } from "@voxelize/aabb";
+import { Collider, Engine as PhysicsEngine } from "@voxelize/physics-engine";
 import { EntityMotionProtocol, MessageProtocol } from "@voxelize/protocol";
+import {
+  BoxGeometry,
+  Group,
+  Mesh,
+  MeshBasicNodeMaterial,
+  PerspectiveCamera,
+  Sprite,
+  SpriteNodeMaterial,
+  Vector3,
+} from "three/webgpu";
 import { describe, expect, it, vi } from "vitest";
+
+import { SpriteText } from "../libs/sprite-text";
 
 import { Entities, Entity, ON_REQUEST_METADATA_METHOD } from "./entities";
 
@@ -80,6 +94,42 @@ describe("Entities interest lifecycle", () => {
     entities.onMessage(entityMessage("OUT_OF_RANGE", "a", null));
     expect(entities.getEntityById("a")).toBeUndefined();
     expect(probe.deleteCount).toBe(1);
+  });
+
+  it("lets the renderer go of everything under a released entity", () => {
+    // three's WebGPU renderer frees a drawable's render state only on the
+    // drawable's (or its material's) dispose event; an entity's meshes
+    // often wear shared materials no one disposes, and a drawn name tag
+    // kept the entity alive. Release fires it for the whole tree and frees
+    // the labels, whatever the entity's own onDelete did.
+    const entities = makeEntities();
+    entities.onMessage(entityMessage("CREATE", "a"));
+    const probe = entities.getEntityById("a") as ProbeEntity;
+    const shared = new MeshBasicNodeMaterial();
+    let sharedFreed = false;
+    shared.addEventListener("dispose", () => {
+      sharedFreed = true;
+    });
+    const body = new Mesh(new BoxGeometry(), shared);
+    probe.add(body);
+    // A label without a canvas (no DOM here): a sprite of SpriteText's kind.
+    const tag = new Sprite(new SpriteNodeMaterial()) as SpriteText;
+    Object.setPrototypeOf(tag, SpriteText.prototype);
+    probe.add(tag);
+    let bodyReleased = false;
+    (body as unknown as Group).addEventListener("dispose" as never, () => {
+      bodyReleased = true;
+    });
+    let tagFreed = false;
+    tag.material.addEventListener("dispose", () => {
+      tagFreed = true;
+    });
+
+    entities.onMessage(entityMessage("OUT_OF_RANGE", "a", null));
+
+    expect(bodyReleased).toBe(true);
+    expect(tagFreed).toBe(true);
+    expect(sharedFreed).toBe(false);
   });
 
   it("resyncs an existing entity when the server re-creates it", () => {
@@ -566,6 +616,124 @@ describe("Entities out-of-order state protection", () => {
   });
 });
 
+describe("Entities motion and state ordered apart", () => {
+  const motionAt = (x: number): EntityMotionProtocol =>
+    ({ position: [x, 0, 0] }) as EntityMotionProtocol;
+
+  const created = () => {
+    const entities = makeEntities();
+    entities.onMessage(
+      entityMessage(
+        "CREATE",
+        "a",
+        { position: [0, 0, 0], name: "first" },
+        { tick: 1 },
+      ),
+    );
+    return { entities, probe: entities.getEntityById("a") as ProbeEntity };
+  };
+
+  // The report this guards: a server repeats an entity's last state on the
+  // reliable lane once it goes quiet; with one watermark for both lanes a
+  // newer motion sample that landed first made that repeat "stale", and
+  // the state it existed to deliver was thrown away.
+  it("takes a state repeat that a newer motion sample overtook", () => {
+    const { entities, probe } = created();
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { tick: 20, motion: motionAt(9) }),
+    );
+    entities.onMessage(
+      entityMessage("UPDATE", "a", { name: "renamed" }, { tick: 15 }),
+    );
+    expect(probe.metadata).toMatchObject({
+      position: [9, 0, 0],
+      name: "renamed",
+    });
+  });
+
+  it("keeps a resting pose that lands after a newer state-only update", () => {
+    const { entities, probe } = created();
+    entities.onMessage(
+      entityMessage("UPDATE", "a", { name: "renamed" }, { tick: 30 }),
+    );
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { tick: 25, motion: motionAt(4) }),
+    );
+    expect(probe.metadata).toMatchObject({
+      position: [4, 0, 0],
+      name: "renamed",
+    });
+    // Each lane still refuses what is older than its own newest.
+    entities.onMessage(
+      entityMessage("UPDATE", "a", { name: "older" }, { tick: 29 }),
+    );
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { tick: 24, motion: motionAt(1) }),
+    );
+    expect(probe.metadata).toMatchObject({
+      position: [4, 0, 0],
+      name: "renamed",
+    });
+    expect(probe.updateCount).toBe(2);
+  });
+
+  it("takes only the fresh lane of a payload that carries both", () => {
+    const { entities, probe } = created();
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { tick: 20, motion: motionAt(9) }),
+    );
+    // A full snapshot from before that motion: its pose is old news, its
+    // state is not.
+    entities.onMessage(
+      entityMessage(
+        "UPDATE",
+        "a",
+        { position: [1, 0, 0], name: "renamed" },
+        { tick: 15 },
+      ),
+    );
+    expect(probe.metadata).toMatchObject({
+      position: [9, 0, 0],
+      name: "renamed",
+    });
+
+    // And the other way round: state already newer, the pose still wanted.
+    entities.onMessage(
+      entityMessage("UPDATE", "a", { name: "newest" }, { tick: 40 }),
+    );
+    entities.onMessage(
+      entityMessage(
+        "UPDATE",
+        "a",
+        { name: "stale" },
+        { tick: 35, motion: motionAt(12) },
+      ),
+    );
+    expect(probe.metadata).toMatchObject({
+      position: [12, 0, 0],
+      name: "newest",
+    });
+  });
+
+  it("lets nothing older than a release through on either lane", () => {
+    const { entities } = created();
+    entities.onMessage(entityMessage("OUT_OF_RANGE", "a", null, { tick: 30 }));
+    entities.onMessage(
+      entityMessage("UPDATE", "a", { name: "late" }, { tick: 20 }),
+    );
+    entities.onMessage(
+      entityMessage(
+        "UPDATE",
+        "a",
+        { position: [5, 0, 0], name: "late" },
+        { tick: 25 },
+      ),
+    );
+    expect(entities.getEntityById("a")).toBeUndefined();
+    expect(entities.appliedTick("a")).toBe(30);
+  });
+});
+
 describe("Entities released watermark retention", () => {
   const watermarkCount = (entities: Entities): number =>
     (entities as unknown as { lastAppliedTick: Map<string, number> })
@@ -693,6 +861,166 @@ describe("Entities server-frozen entities", () => {
   });
 });
 
+describe("Entities off-screen updates", () => {
+  class FrameProbe extends Entity<ProbeData> {
+    public frames = 0;
+    onCreate = () => {};
+    onUpdate = () => {};
+    onDelete = () => {};
+    update = () => {
+      this.frames += 1;
+    };
+  }
+
+  const place = (entities: Entities, id: string, z: number) => {
+    entities.onMessage(entityMessage("CREATE", id, { position: [0, 0, z] }));
+    const probe = entities.getEntityById(id) as unknown as FrameProbe;
+    probe.position.set(0, 0, z);
+    return probe;
+  };
+
+  it("updates what the camera sees or stands near every frame, the rest in turn", () => {
+    const entities = new Entities({ offscreenUpdateInterval: 4 });
+    entities.setClass("probe", FrameProbe);
+    // Looking down -z from the origin.
+    const camera = new PerspectiveCamera(70, 1, 0.1, 500);
+    camera.updateMatrixWorld();
+    const ahead = place(entities, "ahead", -40);
+    const behind = place(entities, "behind", 40);
+    const near = place(entities, "near", 6);
+    const pinned = place(entities, "pinned", 60);
+    pinned.offscreenUpdateInterval = 1;
+
+    const cameraPos = new Vector3();
+    for (let i = 0; i < 12; i++) entities.update(cameraPos, 1000, camera);
+
+    expect(ahead.frames).toBe(12);
+    expect(near.frames).toBe(12);
+    expect(pinned.frames).toBe(12);
+    expect(behind.frames).toBe(3);
+    // Without the camera nothing is skipped.
+    entities.update(cameraPos, 1000);
+    expect(behind.frames).toBe(4);
+  });
+
+  it("judges an entity that poses a child, its group left at the origin, by where the server put it", () => {
+    const entities = new Entities({ offscreenUpdateInterval: 4 });
+    entities.setClass("probe", FrameProbe);
+    // Far from the world origin, looking down -z: the origin is off screen.
+    const camera = new PerspectiveCamera(70, 1, 0.1, 500);
+    camera.position.set(200, 0, 0);
+    camera.updateMatrixWorld();
+    const replicate = (id: string, z: number) => {
+      entities.onMessage(
+        entityMessage("CREATE", id, { position: [200, 0, z] }),
+      );
+      return entities.getEntityById(id) as unknown as FrameProbe;
+    };
+    const ahead = replicate("ahead", -40);
+    const near = replicate("near", 6);
+    const behind = replicate("behind", 40);
+    expect(ahead.position.toArray()).toEqual([0, 0, 0]);
+
+    const cameraPos = camera.position.clone();
+    for (let i = 0; i < 12; i++) entities.update(cameraPos, 1000, camera);
+
+    expect(ahead.frames).toBe(12);
+    expect(near.frames).toBe(12);
+    expect(behind.frames).toBe(3);
+  });
+
+  it("bounds a long body by what a game says it draws, asked on its turn", () => {
+    const reaches = new Map<string, number>([["whale", 30]]);
+    let asks = 0;
+    const entities = new Entities({
+      offscreenUpdateInterval: 4,
+      offscreenRadiusOf: (entity) => {
+        asks += 1;
+        return reaches.get(entity.entId);
+      },
+    });
+    entities.setClass("probe", FrameProbe);
+    // Looking down -z from the origin, 70 degrees wide: at z = -40 the view
+    // ends 28 blocks to the side.
+    const camera = new PerspectiveCamera(70, 1, 0.1, 500);
+    camera.updateMatrixWorld();
+    const side = (id: string) => {
+      entities.onMessage(
+        entityMessage("CREATE", id, { position: [55, 0, -40] }),
+      );
+      const probe = entities.getEntityById(id) as unknown as FrameProbe;
+      probe.position.set(55, 0, -40);
+      return probe;
+    };
+    // Both stand 27 blocks past the edge of the view; the whale's flukes
+    // reach back into it.
+    const whale = side("whale");
+    const minnow = side("minnow");
+    const named = side("named");
+    named.offscreenRadius = 30;
+
+    const cameraPos = new Vector3();
+    for (let i = 0; i < 12; i++) entities.update(cameraPos, 1000, camera);
+
+    expect(whale.frames).toBe(12);
+    expect(named.frames).toBe(12);
+    expect(minnow.frames).toBe(3);
+    // Once when first met, then on each entity's turn: never every frame,
+    // and never for an entity that names its own radius.
+    expect(asks).toBe(2 + 3 + 3);
+
+    // The body shrinks (a calf takes its place): bounded anew by its turn.
+    reaches.set("whale", 1);
+    for (let i = 0; i < 12; i++) entities.update(cameraPos, 1000, camera);
+    expect(whale.frames).toBe(12 + 3 + 3);
+  });
+
+  it("hides by distance from where the server put an entity whose group stays at the origin", () => {
+    class Hideable extends FrameProbe {
+      public hidden: boolean | null = null;
+      setHidden = (hidden: boolean) => {
+        this.hidden = hidden;
+      };
+    }
+    const entities = new Entities();
+    entities.setClass("probe", Hideable);
+    entities.onMessage(
+      entityMessage("CREATE", "close", { position: [200, 0, -10] }),
+    );
+    entities.onMessage(
+      entityMessage("CREATE", "far", { position: [200, 0, -400] }),
+    );
+    const close = entities.getEntityById("close") as unknown as Hideable;
+    const far = entities.getEntityById("far") as unknown as Hideable;
+
+    entities.update(new Vector3(200, 0, 0), 64);
+
+    expect(close.hidden).toBe(false);
+    expect(close.frames).toBe(1);
+    expect(far.hidden).toBe(true);
+    expect(far.frames).toBe(0);
+  });
+});
+
+describe("Entity scene walk", () => {
+  it("places an entity only while something under it draws", () => {
+    const entity = new Entity("a");
+    const tag = new Group();
+    tag.visible = false;
+    entity.add(tag);
+    entity.position.set(3, 4, 5);
+    entity.updateMatrixWorld();
+    expect(entity.matrixWorld.elements[12]).toBe(0);
+    // Asked for directly, it is where it stands.
+    expect(entity.getWorldPosition(new Vector3()).toArray()).toEqual([3, 4, 5]);
+    entity.position.set(6, 7, 8);
+    tag.visible = true;
+    entity.updateMatrixWorld();
+    expect(entity.matrixWorld.elements[12]).toBe(6);
+    expect(tag.matrixWorld.elements[13]).toBe(7);
+  });
+});
+
 describe("Entities on-request metadata", () => {
   const requests = (entities: Entities) =>
     entities.packets.map((packet) => ({
@@ -724,5 +1052,291 @@ describe("Entities on-request metadata", () => {
     expect(requests(entities)).toEqual([
       { name: ON_REQUEST_METADATA_METHOD, payload: { on: false } },
     ]);
+  });
+});
+
+describe("Entities metadata a server repeats", () => {
+  type CreatureData = ProbeData & {
+    wander?: { state: { kind: string; since: number }; home: number[] };
+    herd?: { id: string; members: string[] };
+  };
+
+  class CreatureEntity extends Entity<CreatureData> {}
+
+  function makeCreatures(): Entities {
+    const entities = new Entities();
+    entities.setClass("creature", CreatureEntity);
+    return entities;
+  }
+
+  const whole = (since: number, members: string[] = ["a", "b"]) => ({
+    wander: { state: { kind: "Wandering", since }, home: [4, 60, -2] },
+    herd: { id: "h1", members },
+    name: "Doe",
+  });
+
+  function createCreature(entities: Entities): CreatureEntity {
+    entities.onMessage(
+      entityMessage(
+        "CREATE",
+        "c1",
+        { position: [0, 0, 0], ...whole(10) } as Partial<ProbeData>,
+        { type: "creature" },
+      ),
+    );
+    return entities.map.get("c1") as CreatureEntity;
+  }
+
+  const update = (entities: Entities, metadata: object) =>
+    entities.onMessage(
+      entityMessage("UPDATE", "c1", metadata as Partial<ProbeData>, {
+        type: "creature",
+      }),
+    );
+
+  it("keeps the value it holds when the same one arrives again", () => {
+    const entities = makeCreatures();
+    const creature = createCreature(entities);
+    const held = creature.metadata!;
+
+    // One key changed, so the server sent the creature's whole metadata.
+    update(entities, whole(25));
+
+    const merged = creature.metadata!;
+    expect(merged.wander).toEqual(whole(25).wander);
+    expect(merged.wander).not.toBe(held.wander);
+    // What did not change is the very value that was here already.
+    expect(merged.herd).toBe(held.herd);
+    expect(merged.name).toBe("Doe");
+    expect(merged.position).toBe(held.position);
+  });
+
+  it("takes a value that differs anywhere inside it", () => {
+    const entities = makeCreatures();
+    const creature = createCreature(entities);
+    const held = creature.metadata!;
+
+    update(entities, whole(10, ["a", "b", "c"]));
+    expect(creature.metadata!.herd).toEqual({
+      id: "h1",
+      members: ["a", "b", "c"],
+    });
+    expect(creature.metadata!.herd).not.toBe(held.herd);
+    expect(creature.metadata!.wander).toBe(held.wander);
+
+    // Fewer keys is a difference too, and so is an array against an object.
+    update(entities, { wander: { state: { kind: "Wandering", since: 10 } } });
+    expect(creature.metadata!.wander).toEqual({
+      state: { kind: "Wandering", since: 10 },
+    });
+    update(entities, { herd: ["a", "b", "c"] });
+    expect(creature.metadata!.herd).toEqual(["a", "b", "c"]);
+    update(entities, { herd: null });
+    expect(creature.metadata!.herd).toBeNull();
+  });
+
+  it("still hands every update a metadata object of its own", () => {
+    const entities = makeCreatures();
+    const creature = createCreature(entities);
+    const held = creature.metadata!;
+    update(entities, whole(10));
+    expect(creature.metadata).not.toBe(held);
+    expect(creature.metadata).toEqual(held);
+  });
+
+  it("keeps a target whose identity arrives unchanged, with its position", () => {
+    const entities = makeCreatures();
+    const creature = createCreature(entities);
+    update(entities, { target: { targetType: "Player", id: "p1" } });
+    entities.onMessage(
+      entityMessage("UPDATE", "c1", null, {
+        type: "creature",
+        motion: { position: [1, 0, 0], targetPosition: [9, 9, 9] },
+      }),
+    );
+    const tracked = creature.metadata!.target;
+    expect(tracked).toEqual({
+      targetType: "Player",
+      id: "p1",
+      position: [9, 9, 9],
+    });
+
+    // The metadata lane repeats the identity: nothing about it changed.
+    update(entities, { target: { targetType: "Player", id: "p1" } });
+    expect(creature.metadata!.target).toBe(tracked);
+
+    // A new identity lays over the held target and keeps its position.
+    update(entities, { target: { targetType: "Entity", id: "e7" } });
+    expect(creature.metadata!.target).toEqual({
+      targetType: "Entity",
+      id: "e7",
+      position: [9, 9, 9],
+    });
+  });
+});
+
+describe("Entities replicated colliders", () => {
+  function physicsEngine(
+    getVoxel: (vx: number, vy: number, vz: number) => AABB[] = () => [],
+  ) {
+    return new PhysicsEngine(
+      getVoxel,
+      () => false,
+      () => [],
+      () => 0,
+      () => 0,
+      {
+        gravity: [0, -28, 0],
+        minBounceImpulse: 0,
+        airDrag: 0,
+        fluidDrag: 0,
+        fluidDensity: 1,
+      },
+    );
+  }
+
+  function solidEntities(physics: PhysicsEngine) {
+    const entities = new Entities({ physics });
+    entities.setClass("probe", ProbeEntity);
+    return entities;
+  }
+
+  const boundsOf = (aabbs: readonly AABB[]) =>
+    aabbs.map((aabb) => [
+      aabb.minX,
+      aabb.minY,
+      aabb.minZ,
+      aabb.maxX,
+      aabb.maxY,
+      aabb.maxZ,
+    ]);
+
+  const solid = (
+    position: [number, number, number],
+    colliders: unknown[],
+  ): Partial<ProbeData> => ({ position, colliders }) as Partial<ProbeData>;
+
+  it("places an entity's colliders at its position, moves them with it and drops them on release", () => {
+    const physics = physicsEngine();
+    const added = vi.spyOn(physics, "addCollider");
+    const updated = vi.spyOn(physics, "updateCollider");
+    const entities = solidEntities(physics);
+    const boxes = [[-1, 0, -1, 1, 2, 1]];
+
+    entities.onMessage(entityMessage("CREATE", "a", solid([10, 5, -3], boxes)));
+    expect(added).toHaveBeenCalledTimes(1);
+    const collider = added.mock.results[0].value as Collider;
+    expect(boundsOf(collider.aabbs)).toEqual([[9, 5, -4, 11, 7, -2]]);
+
+    updated.mockClear();
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { motion: { position: [12, 5, -3] } }),
+    );
+    expect(updated).toHaveBeenCalledTimes(1);
+    expect(boundsOf(collider.aabbs)).toEqual([[11, 5, -4, 13, 7, -2]]);
+
+    // Standing still, and the same boxes resent beside another key, move
+    // nothing.
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { motion: { position: [12, 5, -3] } }),
+    );
+    entities.onMessage(
+      entityMessage("UPDATE", "a", {
+        name: "renamed",
+        colliders: [[-1, 0, -1, 1, 2, 1]],
+      } as Partial<ProbeData>),
+    );
+    expect(updated).toHaveBeenCalledTimes(1);
+
+    entities.onMessage(entityMessage("OUT_OF_RANGE", "a", null));
+    expect(collider.aabbs).toEqual([]);
+    expect(added).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops an entity's colliders when the server empties them, and on a new session", () => {
+    const physics = physicsEngine();
+    const removed = vi.spyOn(physics, "removeCollider");
+    const entities = solidEntities(physics);
+
+    entities.onMessage(
+      entityMessage("CREATE", "a", solid([0, 0, 0], [[0, 0, 0, 1, 2, 0.2]])),
+    );
+    entities.onMessage(
+      entityMessage("UPDATE", "a", { colliders: [] } as Partial<ProbeData>),
+    );
+    expect(removed).toHaveBeenCalledTimes(1);
+
+    entities.onMessage(
+      entityMessage("CREATE", "b", solid([0, 0, 0], [[0, 0, 0, 1, 1, 1]])),
+    );
+    entities.onMessage(initMessage());
+    expect(removed).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops a body at an entity's colliders, wherever the entity goes", () => {
+    const physics = physicsEngine((vx, vy, vz) =>
+      vy === 0 ? [new AABB(vx, vy, vz, vx + 1, vy + 1, vz + 1)] : [],
+    );
+    const entities = solidEntities(physics);
+    entities.onMessage(
+      entityMessage(
+        "CREATE",
+        "a",
+        solid([4, 1, 0], [[-0.5, 0, -2, 0.5, 2, 2]]),
+      ),
+    );
+    const body = physics.addBody({
+      aabb: new AABB(-0.4, 1, -0.4, 0.4, 2.8, 0.4),
+    });
+    const walk = () => {
+      for (let frame = 0; frame < 60; frame++) {
+        body.velocity[0] = 4;
+        body.markActive();
+        physics.update(1 / 60);
+      }
+    };
+
+    walk();
+    expect(body.aabb.maxX).toBeLessThanOrEqual(3.5);
+    expect(body.aabb.maxX).toBeGreaterThan(3.49);
+
+    entities.onMessage(
+      entityMessage("UPDATE", "a", null, { motion: { position: [20, 1, 0] } }),
+    );
+    walk();
+    expect(body.aabb.minX).toBeGreaterThan(4.5);
+    expect(body.aabb.maxX).toBeLessThanOrEqual(19.5);
+  });
+
+  it("leaves out a box the engine would refuse, and says so once per type", () => {
+    const physics = physicsEngine();
+    const added = vi.spyOn(physics, "addCollider");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const entities = solidEntities(physics);
+    const boxes = [[0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0], [0, 0, 0, 1], "box"];
+
+    entities.onMessage(entityMessage("CREATE", "a", solid([0, 0, 0], boxes)));
+    entities.onMessage(entityMessage("CREATE", "b", solid([0, 0, 0], boxes)));
+
+    const collider = added.mock.results[0].value as Collider;
+    expect(boundsOf(collider.aabbs)).toEqual([[0, 0, 0, 1, 1, 1]]);
+    expect(entities.getEntityById("a")).toBeDefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('"probe"');
+    warn.mockRestore();
+  });
+
+  it("leaves entities without colliders, and every entity without an engine, alone", () => {
+    const physics = physicsEngine();
+    const added = vi.spyOn(physics, "addCollider");
+    const entities = solidEntities(physics);
+    entities.onMessage(entityMessage("CREATE", "a"));
+    expect(added).not.toHaveBeenCalled();
+
+    const headless = makeEntities();
+    headless.onMessage(
+      entityMessage("CREATE", "b", solid([0, 0, 0], [[0, 0, 0, 1, 1, 1]])),
+    );
+    expect(headless.getEntityById("b")).toBeDefined();
   });
 });

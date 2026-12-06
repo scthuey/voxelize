@@ -1,39 +1,45 @@
 import {
   BufferGeometry,
-  Camera,
+  type Camera,
+  Color,
   Data3DTexture,
   Float32BufferAttribute,
-  type Group,
+  HalfFloatType,
   LinearFilter,
-  Matrix4,
   Mesh,
-  type Scene,
-  type Texture,
-  NormalBlending,
-  type Object3D,
+  NearestFilter,
+  type NodeMaterial,
+  type Renderer,
+  RenderTarget,
   RepeatWrapping,
   RGBAFormat,
-  ShaderMaterial,
+  Scene,
+  type Texture,
   UnsignedByteType,
-  Vector2,
-  Vector3,
-  Vector4,
-  type IUniform,
-  type WebGLRenderer,
-  type WebGLRenderTarget,
-} from "three";
+} from "three/webgpu";
 
 import { WorkerPool } from "../../libs/worker-pool";
-import VolumetricCloudsFragmentShader from "../../shaders/volumetric-clouds/fragment.glsl?raw";
-import VolumetricCloudsVertexShader from "../../shaders/volumetric-clouds/vertex.glsl?raw";
 import { Coords3 } from "../../types";
+import { callbackRenderer } from "../../utils/three-utils";
 
+import { renderClearing } from "./clearing-render";
 import { ORDER_INDEPENDENT_KEY } from "./order-independent-transparency";
 import { SceneDepthCopy } from "./scene-depth-copy";
+import { exemptFromLightCones } from "./light-cones";
 import { markNeverCaster } from "./shadow-casters";
-import { createSkyFogFragment, SKY_FOG_UNIFORM_DECLARATIONS } from "./sky-fog";
+import {
+  createVolumetricCloudCoarseMaterial,
+  createVolumetricCloudMaterial,
+  createVolumetricCloudUniforms,
+  VOLUMETRIC_CLOUD_MAX_LAYERS,
+  type VolumetricCloudsSharedInputs,
+  type VolumetricCloudUniforms,
+} from "./shading/volumetric-clouds";
+import { ownUniform } from "./shading/uniforms";
 import { driftShift } from "./volumetric-clouds-drift";
 import VolumetricCloudWorker from "./workers/volumetric-clouds-worker.ts?worker&inline";
+
+const scratchClear = new Color();
 
 /** How a volumetric deck is drawn. */
 export type VolumetricCloudStyle = "voxel" | "soft";
@@ -85,7 +91,7 @@ export type VolumetricCloudsOptions = {
   seed: number;
 };
 
-export const VOLUMETRIC_CLOUD_MAX_LAYERS = 2;
+export { VOLUMETRIC_CLOUD_MAX_LAYERS };
 
 const defaultLayer: VolumetricCloudLayer = {
   bottom: 260,
@@ -112,11 +118,11 @@ export const defaultVolumetricCloudsOptions: VolumetricCloudsOptions = {
 };
 
 /**
- * The uniforms a volumetric deck reads from the rest of the world (fog, sky
- * glow, sun, and the cloud colour the day cycle drives): pass the classic
- * deck's material uniforms and both decks light and haze alike.
+ * What a volumetric deck reads from the rest of the world (fog, sky glow,
+ * sun, and the cloud colour the day cycle drives): pass the classic deck's
+ * `Clouds.shared` and both decks light and haze alike.
  */
-export type VolumetricCloudsSharedUniforms = Record<string, IUniform>;
+export type VolumetricCloudsSharedUniforms = VolumetricCloudsSharedInputs;
 
 /**
  * Clouds marched through a tileable noise volume instead of meshed. Drawn as
@@ -129,7 +135,7 @@ export type VolumetricCloudsSharedUniforms = Record<string, IUniform>;
  * the face the ray crossed into it); the soft style marches evenly through a
  * filtered volume.
  */
-export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
+export class VolumetricClouds extends Mesh<BufferGeometry, NodeMaterial> {
   public options: VolumetricCloudsOptions;
 
   public isInitialized = false;
@@ -141,18 +147,38 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
     name: "volumetric-cloud-worker",
   });
 
-  private depthUniforms = {
-    sceneDepth: { value: null },
-    sceneDepthReady: { value: 0 },
+  private readonly uniforms: VolumetricCloudUniforms;
+
+  private depthCopy: SceneDepthCopy;
+
+  /**
+   * The half of the deck behind the blended layers: the same march over
+   * the same uniforms, split at their distance, drawn in its own render
+   * under their composite.
+   */
+  private readonly behind: {
+    scene: Scene;
+    mesh: Mesh<BufferGeometry, NodeMaterial>;
   };
 
-  private depthCopy = new SceneDepthCopy(this.depthUniforms);
+  /**
+   * The deck marched at half the frame's size, before its draws into the
+   * frame: they take their even stretches from it and march only the
+   * pixels it cannot stand in for (see `createVolumetricCloudCoarseMaterial`).
+   */
+  private readonly coarse: {
+    scene: Scene;
+    mesh: Mesh<BufferGeometry, NodeMaterial>;
+    target: RenderTarget;
+  };
+
+  /** The render and the camera the half-size march was last drawn for. */
+  private coarseFrame = -1;
+  private coarseCamera: Camera | null = null;
 
   private generation = 0;
 
   private isDisposed = false;
-
-  private resolution = new Vector2();
 
   private isHidden = false;
 
@@ -162,14 +188,54 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
   /** The render whose blended layers the back half drew under. */
   private splitFrame = -1;
 
+  /** The render a depth copy was lent for ({@link borrowDepth}). */
+  private borrowedDepthFrame = -1;
+
   constructor(
     options: Partial<VolumetricCloudsOptions> = {},
-    shared: VolumetricCloudsSharedUniforms = {},
+    shared: VolumetricCloudsSharedUniforms,
   ) {
-    super(...VolumetricClouds.createParts(shared));
-    const material = this.material;
-    material.uniforms.uSceneDepth = this.depthUniforms.sceneDepth;
-    material.uniforms.uSceneDepthReady = this.depthUniforms.sceneDepthReady;
+    const geometry = new BufferGeometry();
+    geometry.setAttribute(
+      "position",
+      new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3),
+    );
+    const uniforms = createVolumetricCloudUniforms();
+    super(geometry, createVolumetricCloudMaterial(uniforms, shared));
+    this.uniforms = uniforms;
+    this.depthCopy = new SceneDepthCopy({
+      sceneDepth: uniforms.sceneDepth,
+      sceneDepthReady: uniforms.sceneDepthReady,
+    });
+    this.material.userData[ORDER_INDEPENDENT_KEY] = false;
+
+    const behindMaterial = createVolumetricCloudMaterial(
+      { ...uniforms, blendedSplit: ownUniform(1) },
+      shared,
+    );
+    const behindMesh = new Mesh(geometry, behindMaterial);
+    behindMesh.frustumCulled = false;
+    const behindScene = new Scene();
+    behindScene.add(behindMesh);
+    this.behind = { scene: behindScene, mesh: behindMesh };
+
+    const coarseMesh = new Mesh(
+      geometry,
+      createVolumetricCloudCoarseMaterial(uniforms, shared),
+    );
+    coarseMesh.frustumCulled = false;
+    const coarseScene = new Scene();
+    coarseScene.add(coarseMesh);
+    const coarseTarget = new RenderTarget(1, 1, {
+      type: HalfFloatType,
+      format: RGBAFormat,
+      depthBuffer: false,
+      generateMipmaps: false,
+      minFilter: NearestFilter,
+      magFilter: NearestFilter,
+    });
+    coarseTarget.texture.name = "VolumetricClouds.coarse";
+    this.coarse = { scene: coarseScene, mesh: coarseMesh, target: coarseTarget };
 
     this.options = { ...defaultVolumetricCloudsOptions, ...options };
     this.frustumCulled = false;
@@ -178,86 +244,10 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
     this.renderOrder = 999_999.25;
     this.visible = false;
     markNeverCaster(this);
+    exemptFromLightCones(this, "clouds sit far past any beam's reach");
 
     this.applyOptions();
     this.regenerate();
-  }
-
-  private static createParts(
-    shared: VolumetricCloudsSharedUniforms,
-  ): [BufferGeometry, ShaderMaterial] {
-    const geometry = new BufferGeometry();
-    geometry.setAttribute(
-      "position",
-      new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3),
-    );
-
-    const material = new ShaderMaterial({
-      vertexShader: VolumetricCloudsVertexShader,
-      fragmentShader: VolumetricCloudsFragmentShader.replace(
-        "#include <sky_fog_pars_fragment>",
-        SKY_FOG_UNIFORM_DECLARATIONS,
-      ).replace(
-        "#include <sky_fog_fragment>",
-        createSkyFogFragment(
-          "sqrt(dot(fogDiff, fogDiff)) / max(uCloudFogDistanceScale, 0.001)",
-        ),
-      ),
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-      blending: NormalBlending,
-      uniforms: {
-        ...shared,
-        uCloudNoise: { value: null },
-        uNoiseSize: { value: new Vector3() },
-        uSceneDepth: { value: null },
-        uSceneDepthReady: { value: 0 },
-        uInverseProjection: { value: new Matrix4() },
-        uCameraWorld: { value: new Matrix4() },
-        uResolution: { value: new Vector2(1, 1) },
-        uStyle: { value: 0 },
-        uBlendedSplit: { value: 0 },
-        uBlendedLayers: { value: null },
-        uMaxDistance: { value: 2400 },
-        uFadeStart: { value: 1200 },
-        uLayerCount: { value: 0 },
-        uLayerSpan: {
-          value: Array.from(
-            { length: VOLUMETRIC_CLOUD_MAX_LAYERS },
-            () => new Vector4(),
-          ),
-        },
-        uLayerCell: {
-          value: Array.from(
-            { length: VOLUMETRIC_CLOUD_MAX_LAYERS },
-            () => new Vector4(1, 1, 1, 1),
-          ),
-        },
-        uLayerShape: {
-          value: Array.from(
-            { length: VOLUMETRIC_CLOUD_MAX_LAYERS },
-            () => new Vector4(),
-          ),
-        },
-        uLayerGridShift: {
-          value: Array.from(
-            { length: VOLUMETRIC_CLOUD_MAX_LAYERS },
-            () => new Vector2(),
-          ),
-        },
-        uLayerNoiseShift: {
-          value: Array.from(
-            { length: VOLUMETRIC_CLOUD_MAX_LAYERS },
-            () => new Vector4(),
-          ),
-        },
-      },
-    });
-    material.toneMapped = false;
-    material.userData[ORDER_INDEPENDENT_KEY] = false;
-
-    return [geometry, material];
   }
 
   /** Change the style or the layers in place; the noise is kept. */
@@ -288,7 +278,12 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
    */
   update(driftClock: number) {
     const { speed, noiseSize } = this.options;
-    const uniforms = this.material.uniforms;
+    const grid = this.uniforms.layerGridShift.array as unknown as {
+      set(x: number, y: number, z: number, w: number): void;
+    }[];
+    const noise = this.uniforms.layerNoiseShift.array as unknown as {
+      set(x: number, y: number, z: number, w: number): void;
+    }[];
     for (let i = 0; i < this.resolvedLayers.length; i++) {
       const layer = this.resolvedLayers[i];
       const shift = driftShift(
@@ -297,8 +292,8 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
         noiseSize[2],
         layer.coverageScale,
       );
-      uniforms.uLayerGridShift.value[i].set(0, shift.grid);
-      uniforms.uLayerNoiseShift.value[i].set(0, shift.noise, 0, shift.coverage);
+      grid[i].set(0, shift.grid, 0, 0);
+      noise[i].set(0, shift.noise, 0, shift.coverage);
     }
   }
 
@@ -306,69 +301,93 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
    * Draws the half of the deck behind the scene's blended layers, under
    * their composite: `layers` is the accumulation's weight target, read for
    * where they stand. Called with the scene's target bound, just before the
-   * composite; the deck's own draw later this render is the front half.
+   * composite; the deck's own draw later this frame is the front half.
    */
-  drawBehindBlended(
-    renderer: WebGLRenderer,
-    scene: Scene,
-    camera: Camera,
-    layers: Texture,
-  ) {
+  drawBehindBlended(renderer: Renderer, camera: Camera, layers: Texture) {
     if (!this.visible) return;
-    // Every argument three passes: a game may wrap this hook and read them.
-    (this.onBeforeRender as Object3D["onBeforeRender"])(
-      renderer,
-      scene,
-      camera,
-      this.geometry,
-      this.material,
-      null as unknown as Group,
-    );
-    const uniforms = this.material.uniforms;
-    uniforms.uBlendedLayers.value = layers;
-    this.setSplit(1);
-    renderer.renderBufferDirect(
-      camera,
-      scene,
-      this.geometry,
-      this.material,
-      this,
-      null,
-    );
-    this.setSplit(2);
-    this.splitFrame = renderer.info.render.frame;
+    this.uniforms.blendedLayers.value = layers;
+    this.captureDepth(renderer);
+    const autoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.render(this.behind.scene, camera);
+    renderer.autoClear = autoClear;
+    this.uniforms.blendedSplit.value = 2;
+    this.splitFrame = renderer.info.frame;
+    this.prepare(renderer, camera);
   }
 
-  private setSplit(split: number) {
-    const uniforms = this.material.uniforms;
-    if (uniforms.uBlendedSplit.value === split) return;
-    uniforms.uBlendedSplit.value = split;
-    // The same material draws twice in a render: make three upload again.
-    this.material.uniformsNeedUpdate = true;
-  }
+  /**
+   * Marches the deck at half the size of the bound target, for the draw
+   * into it that follows this frame. Call it between renders, with the
+   * frame's target bound and its depth final: the world does, before the
+   * deck draws ({@link drawBehindBlended} does for a frame with see-through
+   * layers). A frame that skips it marches every pixel in the deck's own
+   * draw, as does the soft style, whose grain is per pixel.
+   */
+  prepare(renderer: Renderer, camera: Camera) {
+    if (!this.visible || this.options.style !== "voxel") return;
+    const frame = renderer.info.frame;
+    if (this.coarseFrame === frame && this.coarseCamera === camera) return;
+    const target = renderer.getRenderTarget();
+    if (!target) return;
+    const u = this.uniforms;
+    if (this.splitFrame !== frame) u.blendedSplit.value = 0;
+    this.captureDepth(renderer);
 
-  onBeforeRender = (
-    renderer: WebGLRenderer,
-    _scene: unknown,
-    camera: Camera,
-  ) => {
-    const uniforms = this.material.uniforms;
-    uniforms.uInverseProjection.value.copy(camera.projectionMatrixInverse);
-    uniforms.uCameraWorld.value.copy(camera.matrixWorld);
-
-    const target = renderer.getRenderTarget() as WebGLRenderTarget | null;
-    if (target) {
-      this.resolution.set(target.width, target.height);
-    } else {
-      renderer.getDrawingBufferSize(this.resolution);
+    const coarse = this.coarse.target;
+    const width = Math.max(1, Math.ceil(target.width / 2));
+    const height = Math.max(1, Math.ceil(target.height / 2));
+    if (coarse.width !== width || coarse.height !== height) {
+      coarse.setSize(width, height);
     }
-    uniforms.uResolution.value.copy(this.resolution);
+    u.frameSize.value.set(target.width, target.height);
+    u.coarseSize.value.set(width, height);
 
-    // No back half this render (no blended layers accumulated): one march.
-    if (this.splitFrame !== renderer.info.render.frame) this.setSplit(0);
+    const clearAlpha = renderer.getClearAlpha();
+    renderer.getClearColor(scratchClear);
+    renderer.setClearColor(0x000000, 0);
+    renderer.setRenderTarget(coarse);
+    try {
+      renderClearing(renderer, this.coarse.scene, camera, { color: true });
+    } finally {
+      renderer.setClearColor(scratchClear, clearAlpha);
+      renderer.setRenderTarget(target);
+    }
+    u.coarse.value = coarse.texture;
+    u.coarseReady.value = 1;
+    this.coarseFrame = frame;
+    this.coarseCamera = camera;
+  }
 
-    this.depthCopy.capture(renderer, target);
+  onBeforeRender = (renderer: unknown, _scene: unknown, camera: Camera) => {
+    const gpu = callbackRenderer(renderer);
+    const frame = gpu.info.frame;
+    // No back half this frame (no blended layers accumulated): one march.
+    if (this.splitFrame !== frame) this.uniforms.blendedSplit.value = 0;
+    // No half-size march for this view: every pixel marches for itself.
+    this.uniforms.coarseReady.value =
+      this.coarseFrame === frame && this.coarseCamera === camera ? 1 : 0;
+    this.captureDepth(gpu);
   };
+
+  /**
+   * Hands the deck a copy of the frame's depth that already exists this
+   * render (the world's, made as its blended layers open: nothing after
+   * it writes depth), so the deck makes none of its own. Without one it
+   * copies the bound target's depth itself.
+   */
+  borrowDepth(renderer: Renderer, depth: Texture) {
+    this.uniforms.sceneDepth.value = depth;
+    this.uniforms.sceneDepthReady.value = 1;
+    this.borrowedDepthFrame = renderer.info.frame;
+    // Its own copy would sit idle at the size of the frame.
+    this.depthCopy.dispose();
+  }
+
+  private captureDepth(renderer: Renderer) {
+    if (this.borrowedDepthFrame === renderer.info.frame) return;
+    this.depthCopy.capture(renderer, renderer.getRenderTarget());
+  }
 
   dispose() {
     this.isDisposed = true;
@@ -377,35 +396,36 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
     this.texture?.dispose();
     this.geometry.dispose();
     this.material.dispose();
+    this.behind.mesh.material.dispose();
+    this.coarse.mesh.material.dispose();
+    this.coarse.target.dispose();
   }
 
   private applyOptions() {
     const { style, layers, maxDistance, fadeStartRatio } = this.options;
-    const uniforms = this.material.uniforms;
+    const u = this.uniforms;
 
-    uniforms.uStyle.value = style === "soft" ? 1 : 0;
-    uniforms.uMaxDistance.value = maxDistance;
-    uniforms.uFadeStart.value = maxDistance * fadeStartRatio;
+    u.style.value = style === "soft" ? 1 : 0;
+    u.maxDistance.value = maxDistance;
+    u.fadeStart.value = maxDistance * fadeStartRatio;
 
     const count = Math.min(layers.length, VOLUMETRIC_CLOUD_MAX_LAYERS);
-    uniforms.uLayerCount.value = count;
+    u.layerCount.value = count;
+    const span = u.layerSpan.array as unknown as Vector4Like[];
+    const cell = u.layerCell.array as unknown as Vector4Like[];
+    const shape = u.layerShape.array as unknown as Vector4Like[];
     this.resolvedLayers.length = 0;
     for (let i = 0; i < count; i++) {
       const layer = { ...defaultLayer, ...layers[i] };
       this.resolvedLayers.push(layer);
-      uniforms.uLayerSpan.value[i].set(
-        layer.bottom,
-        layer.top,
-        layer.coverage,
-        layer.extinction,
-      );
-      uniforms.uLayerCell.value[i].set(
+      span[i].set(layer.bottom, layer.top, layer.coverage, layer.extinction);
+      cell[i].set(
         layer.cell[0],
         layer.cell[1],
         layer.cell[2],
         layer.coverageScale,
       );
-      uniforms.uLayerShape.value[i].set(
+      shape[i].set(
         layer.bottomRound,
         layer.topRound,
         layer.shadeFloor,
@@ -414,6 +434,7 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
     }
 
     this.visible = this.isInitialized && count > 0 && !this.isHidden;
+    this.behind.mesh.visible = this.visible;
   }
 
   private regenerate() {
@@ -446,11 +467,13 @@ export class VolumetricClouds extends Mesh<BufferGeometry, ShaderMaterial> {
 
         this.texture?.dispose();
         this.texture = texture;
-        this.material.uniforms.uCloudNoise.value = texture;
-        this.material.uniforms.uNoiseSize.value.set(...noiseSize);
+        this.uniforms.noise.value = texture;
+        this.uniforms.noiseSize.value.set(...noiseSize);
         this.isInitialized = true;
         this.applyOptions();
       },
     });
   }
 }
+
+type Vector4Like = { set(x: number, y: number, z: number, w: number): void };

@@ -16,8 +16,8 @@ use crate::{
         profiler::Profiler, system_profiler::WorldTimingContext, Client, Clients, MessageQueues,
         Stats, WorldConfig,
     },
-    EncodedMessage, EncodedMessageQueue, EntityOperation, MessageType, ReplicatedStateBuffer,
-    LogRateLimiter, Transports,
+    EncodedMessage, EncodedMessageQueue, EntityOperation, LogRateLimiter, MessageType,
+    ReplicatedStateBuffer, Transports,
 };
 
 /// How often (wall-clock ms) each client's motion-gap distribution is
@@ -62,6 +62,9 @@ fn is_immediate(message: &Message) -> bool {
         | Ok(MessageType::Method)
         | Ok(MessageType::Join)
         | Ok(MessageType::Leave) => true,
+        // A voice frame is 20 ms of sound: a tick lost to the async encode
+        // round-trip is latency every listener hears.
+        Ok(MessageType::Voice) => true,
         // Messages carrying an entity CREATE encode synchronously so a
         // freshly spawned entity reaches nearby clients on the tick it first
         // streams, instead of losing a tick to the async encode round-trip.
@@ -199,9 +202,7 @@ fn batch_messages(messages: Vec<(Message, ClientFilter)>) -> Vec<(Message, Clien
 /// messages ("invalid wire type 4").
 fn send_rtc(rtc_sender: Option<&UnboundedSender<Vec<u8>>>, data: &[u8]) -> bool {
     match rtc_sender {
-        Some(rtc_sender) if fits_one_datagram(data.len()) => {
-            rtc_sender.send(data.to_vec()).is_ok()
-        }
+        Some(rtc_sender) if fits_one_datagram(data.len()) => rtc_sender.send(data.to_vec()).is_ok(),
         _ => false,
     }
 }
@@ -209,11 +210,24 @@ fn send_rtc(rtc_sender: Option<&UnboundedSender<Vec<u8>>>, data: &[u8]) -> bool 
 /// Send encoded bytes to a client over its WebRTC data channel when one is
 /// available and the message fits one datagram, otherwise over its
 /// WebSocket channel.
-fn send_to_client(client: &Client, rtc_sender: Option<&UnboundedSender<Vec<u8>>>, data: &[u8]) {
+fn send_to_client(
+    client: &Client,
+    rtc_sender: Option<&UnboundedSender<Vec<u8>>>,
+    data: &[u8],
+) -> StateLane {
     if send_rtc(rtc_sender, data) {
-        return;
+        return StateLane::Lossy;
     }
     let _ = client.sender.send(data.to_vec());
+    StateLane::Reliable
+}
+
+/// Which lane a state message went out on: the data channel, which may drop
+/// it, or the socket, which will not.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StateLane {
+    Lossy,
+    Reliable,
 }
 
 impl<'a> System<'a> for BroadcastSystem {
@@ -268,7 +282,11 @@ impl<'a> System<'a> for BroadcastSystem {
                 let encoded = EncodedMessage {
                     data,
                     msg_type,
-                    is_rtc_eligible: false,
+                    // Voice is the one immediate message that is a stream,
+                    // not a fact: it takes the unreliable lane when the
+                    // client has one, so a lost frame is skipped instead of
+                    // holding up every frame behind it.
+                    is_rtc_eligible: msg_type == MessageType::Voice as i32,
                     perf: outbound_perf,
                     chunk_count,
                     queued_at,
@@ -462,7 +480,13 @@ impl<'a> System<'a> for BroadcastSystem {
                     message = message.json(&json!({ "townPerfTraceId": trace_id }).to_string());
                 }
                 let data = encode_message(&message.build());
-                send_to_client(client, rtc_sender.as_ref(), &data);
+                let lane = send_to_client(client, rtc_sender.as_ref(), &data);
+                replicated_state.note_entities_sent(
+                    client_id,
+                    &flush.entities,
+                    lane == StateLane::Lossy,
+                    now_ms,
+                );
 
                 if perf::is_enabled() {
                     let mut depths = Map::new();
@@ -515,7 +539,13 @@ impl<'a> System<'a> for BroadcastSystem {
                     .tick(tick)
                     .build();
                 let data = encode_message(&message);
-                send_to_client(client, rtc_sender.as_ref(), &data);
+                let lane = send_to_client(client, rtc_sender.as_ref(), &data);
+                replicated_state.note_peers_sent(
+                    client_id,
+                    &flush.peers,
+                    lane == StateLane::Lossy,
+                    now_ms,
+                );
 
                 if perf::is_enabled() {
                     perf::log(
@@ -530,6 +560,33 @@ impl<'a> System<'a> for BroadcastSystem {
                         }),
                     );
                 }
+            }
+        }
+
+        // The last word must arrive. State sent on the lossy lane that
+        // nothing newer has followed is repeated here on the socket, after
+        // this tick's flush so whatever just went out counts as the newer
+        // one (see `LOSSY_SETTLE_MS`). A backed-up socket waits its turn:
+        // what is owed keeps, and keeps being replaced by newer sends.
+        for (client_id, client) in clients.iter() {
+            if client.sender.control_len() > crate::STATE_FLUSH_MAX_SOCKET_BACKLOG {
+                continue;
+            }
+            let entities = replicated_state.take_settled_entities(client_id, now_ms);
+            if !entities.is_empty() {
+                let message = Message::new(&MessageType::Entity)
+                    .entities(&entities)
+                    .tick(tick)
+                    .build();
+                let _ = client.sender.send(encode_message(&message));
+            }
+            let peers = replicated_state.take_settled_peers(client_id, now_ms);
+            if !peers.is_empty() {
+                let message = Message::new(&MessageType::Peer)
+                    .peers(&peers)
+                    .tick(tick)
+                    .build();
+                let _ = client.sender.send(encode_message(&message));
             }
         }
 
@@ -657,6 +714,35 @@ mod tests {
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<Vec<u8>> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn a_voice_message_goes_out_the_tick_it_is_queued_and_on_no_shared_lane() {
+        let voice = Message::new(&MessageType::Voice).build();
+        assert!(is_immediate(&voice), "20 ms of sound cannot wait a tick");
+        assert!(!can_batch(voice.r#type), "each message has its own listeners");
+        assert!(!is_bulk(voice.r#type));
+        assert!(!should_send_to_transport(voice.r#type));
+    }
+
+    #[test]
+    fn a_voice_frame_rides_rtc_and_falls_back_to_the_websocket() {
+        let mut message = Message::new(&MessageType::Voice).build();
+        message.voices = vec![crate::protocols::Voice {
+            sender: "speaker".to_owned(),
+            seq: 1,
+            data: vec![9; crate::VOICE_MAX_FRAME_BYTES],
+            end: false,
+        }];
+        let data = encode_message(&message);
+        assert!(fits_one_datagram(data.len()), "the largest frame is one datagram");
+
+        let (client, mut control_rx, mut rtc_rx) = client_with_rtc();
+        assert!(send_rtc(client.sender.rtc().as_ref(), &data));
+        assert_eq!(drain(&mut rtc_rx), vec![data.clone()]);
+        assert!(drain(&mut control_rx).is_empty());
+
+        assert!(!send_rtc(None, &data), "no channel: the caller sends it on the socket");
     }
 
     #[test]
