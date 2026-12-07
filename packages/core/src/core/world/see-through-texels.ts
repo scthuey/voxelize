@@ -92,7 +92,7 @@ export function readImagePixels(image: unknown): Uint8ClampedArray | null {
 }
 
 /** A data texture's bytes when they are RGBA8, else its image's pixels. */
-function readTexturePixels(texture: Texture): ArrayLike<number> | null {
+export function readTexturePixels(texture: Texture): ArrayLike<number> | null {
   const data = (texture.image as { data?: unknown } | null)?.data;
   if (!data) return readImagePixels(texture.image);
   const isRgba8 =

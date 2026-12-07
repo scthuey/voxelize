@@ -1,6 +1,12 @@
-import { DataTexture, Vector3 } from "three/webgpu";
+import {
+  DataTexture,
+  RGBAFormat,
+  UnsignedByteType,
+  Vector3,
+} from "three/webgpu";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { Block } from "./block";
 import { ChunkRenderer } from "./chunk-renderer";
 import type { FarTerrainUniforms } from "./shading/far-terrain";
 import {
@@ -10,6 +16,7 @@ import {
   FarTerrain,
   FarTerrainOptions,
   FarTerrainSharedUniforms,
+  readFarFaceLook,
 } from "./far-terrain";
 import {
   buildFarLandMesh,
@@ -657,5 +664,100 @@ describe("FarTerrain water", () => {
       }),
     );
     expect(at(1, 1)).toBe(Math.round(((86.875 - 60) / 32) * 255));
+  });
+  it("shows its floor the way the chunk water does: through a refraction only while the chunks refract", () => {
+    const sharedUniforms = shared();
+    const far = new FarTerrain(sharedUniforms, {
+      distance: 256,
+      buildMesh: syncBuild,
+      faceLook: () => grass,
+    });
+    far.configure(descriptor);
+    const uniforms = (far as unknown as { uniforms: FarTerrainUniforms })
+      .uniforms;
+    far.update(new Vector3(2, 120, 2), world);
+    expect(uniforms.refracts.value).toBe(1);
+    // A host that turns the chunk water's refraction off (the kill switch)
+    // gets the far sea it then draws: water over the floor by its blend.
+    sharedUniforms.waterRefractionStrength.value = 0;
+    far.update(new Vector3(2, 120, 2), world);
+    expect(uniforms.refracts.value).toBe(0);
+  });
+});
+
+describe("a water block's far look", () => {
+  // A fluid's top owns its own texture (the mesher draws the surface
+  // through it): a host that paints it one colour leaves a 1x1 picture,
+  // not a range of the atlas.
+  const water = {
+    name: "water",
+    isFluid: true,
+    faces: [{ name: "py", dir: [0, 1, 0], range: {} }],
+  } as unknown as Block;
+  const painted = (rgba: number[]) => {
+    const texture = new DataTexture(
+      Uint8Array.from(rgba),
+      1,
+      1,
+      RGBAFormat,
+      UnsignedByteType,
+    );
+    return { map: texture };
+  };
+
+  it("is read from a face's own texture, with how opaque it is", () => {
+    const look = must(
+      readFarFaceLook(water, 7, "top", 0, () =>
+        painted([0x3f, 0x86, 0xa0, 255]),
+      ),
+    );
+    expect(look.isFluid).toBe(true);
+    expect(look.opacity).toBe(1);
+    expect(look.color[2]).toBeGreaterThan(look.color[0]);
+    expect(look.size).toBe(1);
+  });
+
+  it("keeps a see-through texture's share", () => {
+    const look = must(
+      readFarFaceLook(water, 7, "top", 0, () =>
+        painted([0x3f, 0x86, 0xa0, 153]),
+      ),
+    );
+    expect(look.opacity).toBeCloseTo(0.6, 2);
+  });
+
+  it("gives the far water the named block's colour and opacity", async () => {
+    const block = [0.02, 0.24, 0.35] as const;
+    const far = new FarTerrain(shared(), {
+      distance: 256,
+      buildMesh: syncBuild,
+      faceLook: (id) =>
+        id === 9
+          ? { color: block, isTinted: false, isFluid: true, opacity: 1 }
+          : grass,
+    });
+    far.configure({ ...descriptor, waterBlock: 9 });
+    far.onMethodReply(FAR_TERRAIN_METHOD, tileReply());
+    await settle(far, () => landMeshes(far).length > 0);
+    const uniforms = (far as unknown as { uniforms: FarTerrainUniforms })
+      .uniforms;
+    expect(uniforms.waterColor.value.toArray()).toEqual([...block]);
+    expect(uniforms.waterOpacity.value).toBe(1);
+  });
+
+  it("leaves the host's colour and the surface's own opacity without one", async () => {
+    const far = new FarTerrain(shared(), {
+      distance: 256,
+      buildMesh: syncBuild,
+      faceLook: () => grass,
+      waterColor: "#336699",
+    });
+    far.configure(descriptor);
+    far.onMethodReply(FAR_TERRAIN_METHOD, tileReply());
+    await settle(far, () => landMeshes(far).length > 0);
+    const uniforms = (far as unknown as { uniforms: FarTerrainUniforms })
+      .uniforms;
+    expect(uniforms.waterOpacity.value).toBe(0);
+    expect(uniforms.waterColor.value.getHexString()).toBe("336699");
   });
 });

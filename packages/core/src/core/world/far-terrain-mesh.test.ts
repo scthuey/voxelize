@@ -536,6 +536,36 @@ describe("buildFarLandMesh, a smooth class", () => {
     expect(inner).toHaveLength(0);
   });
 
+  it("carries no fresh water on a slope that has none, or the water over it", () => {
+    // Over its slope the face carried its own ground as a lake's surface,
+    // and the shading drew the half of it under that level as water.
+    const dry = groundTops(
+      must(
+        buildFarLandMesh(
+          inputOf(5, (i) => 100 + i, {
+            classes: new Uint8Array(25).fill(1),
+            smooth,
+          }),
+        ),
+      ),
+    );
+    expect(dry.length).toBeGreaterThan(0);
+    for (const q of dry) expect(q.top).toBe(FAR_NO_WATER);
+    // A slope under standing fresh water carries that water's top.
+    const wet = groundTops(
+      must(
+        buildFarLandMesh(
+          inputOf(5, (i) => 100 + i, {
+            classes: new Uint8Array(25).fill(1),
+            smooth,
+            waterTops: new Int16Array(25).fill(110),
+          }),
+        ),
+      ),
+    );
+    for (const q of wet) expect(q.top).toBe(110);
+  });
+
   it("meets its neighbour cell along one edge", () => {
     const input = inputOf(4, (i, j) => 100 + ((i * 7 + j * 3) % 5), {
       classes: new Uint8Array(16).fill(1),

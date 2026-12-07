@@ -127,6 +127,20 @@ export class StaticBatchedMesh extends BatchedMesh {
     return id;
   }
 
+  /**
+   * Growing replaces the indirect, matrices and colours textures. three
+   * 0.187's render object keys them by uuid but re-reads that key only when
+   * the material's version moves, so without the bump every instance keeps
+   * drawing from the disposed textures: wrong places, wrong colours.
+   */
+  override setInstanceCount(maxInstanceCount: number) {
+    super.setInstanceCount(maxInstanceCount);
+    const materials = Array.isArray(this.material)
+      ? this.material
+      : [this.material];
+    for (const material of materials) material.needsUpdate = true;
+  }
+
   /** The renderer drawing this pass, for the draw list's own upload. */
   private drawingRenderer: unknown = null;
 

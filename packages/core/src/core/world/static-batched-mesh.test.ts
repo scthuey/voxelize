@@ -256,4 +256,15 @@ describe("StaticBatchedMesh", () => {
     expect(depth.order).toEqual([...depth.order].sort((a, b) => a - b));
     expect(blended.order).not.toEqual(depth.order);
   });
+  it("makes the renderer take the new instance textures when it grows", () => {
+    // three's render object caches the matrices and colours textures by
+    // uuid and re-reads them only when the material's version moves; a
+    // grown batch replaces both, so a stale cache draws every instance
+    // from the old ones.
+    const batch = make(StaticBatchedMesh, false);
+    const material = batch.material as MeshBasicNodeMaterial;
+    const version = material.version;
+    batch.setInstanceCount(batch.maxInstanceCount * 2);
+    expect(material.version).toBeGreaterThan(version);
+  });
 });

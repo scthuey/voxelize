@@ -75,6 +75,7 @@ import {
   type FarTerrainSharedUniforms,
   type FarTerrainUniforms,
 } from "./shading/far-terrain";
+import { readTexturePixels } from "./see-through-texels";
 import { AtlasTexture } from "./textures";
 import FarTerrainWorker from "./workers/far-terrain-worker.ts?worker&inline";
 
@@ -305,23 +306,36 @@ export function readFarFaceLook(
       ({ dir }) =>
         dir[0] === wanted[0] && dir[1] === wanted[1] && dir[2] === wanted[2],
     ) ?? faces[0];
-  const atlas = materialOf(block, face.name)?.map;
-  if (!(atlas instanceof AtlasTexture)) {
+  const map = materialOf(block, face.name)?.map;
+  // A face of its own (a fluid's surface) wears a texture of its own, not
+  // a range of the atlas.
+  const pixels =
+    map instanceof AtlasTexture
+      ? map.readRangePixels(face.range)
+      : map instanceof Texture
+        ? readTexturePixels(map)
+        : undefined;
+  if (pixels === undefined) {
     console.warn(
-      `[far-terrain] ${block.name}'s ${face.name} face has no atlas; its far colour is grey`,
+      `[far-terrain] ${block.name}'s ${face.name} face has no texture; its far colour is grey`,
     );
     return grey;
   }
-  const pixels = atlas.readRangePixels(face.range);
   if (!pixels) return null;
   const color = meanLinearRgb(pixels);
   if (!color) return null;
+  let alpha = 0;
+  for (let at = 3; at < pixels.length; at += 4) alpha += pixels[at];
+  // Only a square picture is laid out as texels; any other keeps its mean.
+  const size = Math.sqrt(pixels.length / 4);
+  const isSquare = Number.isInteger(size);
   return {
     color,
     isTinted: farFaceTakesTint(face),
     isFluid: side === "top" && block.isFluid === true,
-    pixels,
-    size: Math.round(Math.sqrt(pixels.length / 4)),
+    opacity: alpha / (255 * (pixels.length / 4)),
+    pixels: isSquare ? pixels : undefined,
+    size: isSquare ? size : undefined,
   };
 }
 
@@ -964,6 +978,8 @@ export class FarTerrain extends Group {
     this.stats.isActive = true;
     this.stats.distance = this.options.distance;
     this.ringCenter.value.set(position.x, position.z);
+    this.uniforms.refracts.value =
+      this.shared.waterRefractionStrength.value > 0 ? 1 : 0;
     this.shared.farSeam.value = farSeamScale(
       world.chunkSize,
       this.options.seamBand,
@@ -1388,10 +1404,20 @@ export class FarTerrain extends Group {
       waterBlock !== undefined
         ? [waterBlock]
         : materials.map((material) => material.top);
+    this.waterColor.value.set(this.options.waterColor);
+    this.uniforms.waterTexture.value.set(this.options.waterColor);
+    this.uniforms.waterOpacity.value = 0;
     for (const top of waterTops) {
       const look = this.faceLooks.get(farFaceKey(top, "top"));
       if (waterBlock === undefined && !look?.isFluid) continue;
-      if (look) this.uniforms.waterTexture.value.setRGB(...look.color);
+      if (look) {
+        this.uniforms.waterTexture.value.setRGB(...look.color);
+        this.uniforms.waterOpacity.value = look.opacity ?? 0;
+        // The block named is the water the chunks draw: its colour is the
+        // far water's too, as theirs is their lit texture.
+        if (waterBlock !== undefined)
+          this.waterColor.value.setRGB(...look.color);
+      }
       break;
     }
     const sky = this.descriptor?.skyMaterial;

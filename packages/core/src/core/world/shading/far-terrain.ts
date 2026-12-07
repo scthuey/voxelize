@@ -89,6 +89,7 @@ export type FarTerrainSharedUniforms = SkyFogInputs &
     | "farSeam"
     | "farBlockFromWorld"
     | "farWorldFromBlock"
+    | "waterRefractionStrength"
   > &
   Pick<
     ShaderLightingUniforms,
@@ -257,6 +258,18 @@ export function createFarTerrainUniforms(textures: {
      * level is its water top (a whole block) less this.
      */
     waterDip: ownUniform(0.125),
+    /**
+     * 1 while the chunk water refracts its floor, 0 once the host has turned
+     * that off (`waterRefractionStrength` 0): the far sea then shows its
+     * floor as that chunk water does, only through its own blend.
+     */
+    refracts: ownUniform(1),
+    /**
+     * The water texture's own opacity (its mean alpha), which the chunk
+     * water starts from before the surface's floor: 1 for a solid texture,
+     * whose water hides its bed. 0 leaves it to the surface.
+     */
+    waterOpacity: ownUniform(0),
   };
 }
 
@@ -1027,14 +1040,22 @@ function farSea(
       )
       .add(CHUNK_WATER_TINT.near);
     const water = mix(baseWater, bodyTint, tintShare);
+    // The floor in the water's own colour is the refraction's: without it
+    // the chunk water keeps its colour and leaves the floor to the blend.
+    // Mixing it in regardless drew a shallow far sea as its sand, that
+    // turned blue as the chunks loaded over it.
     const color = mix(
-      floorLit.mul(floorShade),
       water,
       mix(
-        clamp(fresnel.mul(0.28).add(thicknessScatter).add(0.12), 0, 1),
-        1,
-        bodyHides,
+        floorLit.mul(floorShade),
+        water,
+        mix(
+          clamp(fresnel.mul(0.28).add(thicknessScatter).add(0.12), 0, 1),
+          1,
+          bodyHides,
+        ),
       ),
+      u.refracts,
     ).toVar();
     const deepTransmit = exp(
       max(seaDepth.sub(W.deepSurfaceClearDepth), 0).mul(
@@ -1066,7 +1087,10 @@ function farSea(
     );
     const alpha = max(
       mix(
-        W.refractedSurfaceAlphaFloor,
+        max(
+          u.waterOpacity,
+          mix(W.surfaceAlphaFloor, W.refractedSurfaceAlphaFloor, u.refracts),
+        ),
         1,
         fresnel.mul(fresnel).mul(W.fresnelAlphaStrength),
       ),

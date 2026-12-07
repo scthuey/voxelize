@@ -31,9 +31,10 @@ export type FarTerrainDescriptor = {
   /** The class of the sea floor, which shallow far water shows through. */
   seabedMaterial?: number;
   /**
-   * The water block: turned far water takes the brightness of its texture,
-   * as the chunks' water does. Absent leaves that to the first material
-   * whose top is a fluid, then to the host's water colour.
+   * The water block: the far water wears its texture as the chunks' water
+   * does, its colour and its opacity (a solid texture draws solid water),
+   * and turned far water takes its brightness. Absent leaves the colour to
+   * the host's and the rest to the first material whose top is a fluid.
    */
   waterBlock?: number;
   /** The tree species tiles' canopy samples name, by index. */
@@ -102,6 +103,8 @@ export type FarFaceLook = {
   isTinted: boolean;
   /** Whether the face is a fluid's surface: drawn as water, not as its texture. */
   isFluid?: boolean;
+  /** The texture's mean alpha (0 to 1): what the chunks' water starts its opacity from. */
+  opacity?: number;
   pixels?: ArrayLike<number>;
   size?: number;
 };
